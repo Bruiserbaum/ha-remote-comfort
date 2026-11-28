@@ -30,6 +30,10 @@ Part of [BaumHome](https://github.com/Bruiserbaum/BaumHome), a collection of my 
 
 ### HACS (custom repository)
 
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Bruiserbaum&repository=ha-remote-comfort&category=integration)
+
+Click the button, or:
+
 1. HACS → ⋮ → **Custom repositories** → add `https://github.com/Bruiserbaum/ha-remote-comfort`, category **Integration**.
 2. Install **Remote Comfort**, then restart Home Assistant.
 
