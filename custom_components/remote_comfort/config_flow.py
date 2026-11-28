@@ -391,6 +391,9 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
                 vol.Optional(CONF_FLOOR): sel.FloorSelector(),
                 vol.Required(CONF_COMPENSATE, default=True): _BOOL,
                 vol.Required("changeover", default=True): _BOOL,
+                vol.Optional("used_for"): sel.SelectSelector(
+                    sel.SelectSelectorConfig(options=ROLES, multiple=True, translation_key="role")
+                ),
             }
         )
 

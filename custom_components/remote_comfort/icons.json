@@ -24,6 +24,31 @@
       },
       "room_temperature": {
         "default": "mdi:thermometer"
+      },
+      "outdoor_temperature": {
+        "default": "mdi:thermometer"
+      },
+      "forecast_high": {
+        "default": "mdi:thermometer-chevron-up"
+      },
+      "forecast_low": {
+        "default": "mdi:thermometer-chevron-down"
+      },
+      "setup_check": {
+        "default": "mdi:clipboard-check-outline",
+        "state": {
+          "warning": "mdi:clipboard-alert-outline",
+          "problem": "mdi:clipboard-remove-outline"
+        }
+      },
+      "zone_thermostat": {
+        "default": "mdi:thermostat"
+      },
+      "zone_setpoint": {
+        "default": "mdi:target"
+      },
+      "zone_activity": {
+        "default": "mdi:information-outline"
       }
     },
     "binary_sensor": {
@@ -72,6 +97,11 @@
       },
       "away_heat": {
         "default": "mdi:home-export-outline"
+      }
+    },
+    "button": {
+      "run_setup_check": {
+        "default": "mdi:stethoscope"
       }
     }
   }

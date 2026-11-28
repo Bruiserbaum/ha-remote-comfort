@@ -53,8 +53,27 @@ Requires Home Assistant **2025.7** or newer.
    - Set safety limits: the house guard, failsafe setpoints, and an optional phone notification.
 2. On the Remote Comfort integration page:
    - **Add HVAC zone** once per thermostat (or per zone thermostat on a zoning panel). Zones served by the same furnace or air handler need the **same HVAC unit name**. That shared name is what enables balancing.
-   - **Add room** once per room. Pick its temperature sensors, the zone that serves it, its role, and its floor.
-3. Fine-tune anything later under **Configure**: safety, general, schedule, comfort, weather, and balancing.
+   - **Add room** (optional) once per room. Pick its temperature sensors, the zone that serves it, its role, and its floor.
+3. Press **Run setup check** on the Remote Comfort device (see [Checking it works](#checking-it-works)).
+4. Fine-tune anything later under **Configure**: safety, general, schedule, comfort, weather, changeover, and balancing.
+
+### Example: a two-floor house, sleeping upstairs
+
+| | Zone 1 | Zone 2 |
+|---|---|---|
+| Name | Second floor | First floor |
+| Thermostat for this zone | the upstairs thermostat | the downstairs thermostat |
+| HVAC unit | Main unit (if one system feeds both floors) | Main unit |
+| Floor | Second floor | First floor |
+| What's in this zone | Bedrooms (+ Office if you work upstairs) | Living spaces, Other |
+
+With that:
+
+- **At night**, the second floor is the priority. It's held at your sleep targets, the first floor is relaxed, and on a shared unit the first floor is closed when upstairs is much warmer, so the cold air goes up.
+- **During the day**, the first floor is the priority and the bedrooms are relaxed.
+- **Upstairs running hotter** needs no setting. Balancing reacts to whichever floor is actually further from its target.
+
+"What's in this zone" is the quick setup. For finer control, add rooms with their own sensors; rooms take precedence over the zone setting.
 
 > **Turn off your thermostats' own schedules.** Remote Comfort sends setpoints every few minutes. A thermostat schedule (Ecobee comfort settings, Nest auto-schedule, etc.) would fight it, and would also look like a manual change.
 
@@ -72,6 +91,20 @@ Requires Home Assistant **2025.7** or newer.
 | `binary_sensor.<zone>_zone_balancing` | On while the zone is closed to push air elsewhere. |
 | `sensor.<room>_temperature` | Average of the room's working sensors. Attributes include floor, role, zone, HVAC unit, and each sensor's status (ok, unavailable, stale, outlier...). |
 | `binary_sensor.remote_comfort_<name>_problem` | Diagnostic. On while anything is missing, misbehaving, or a thermostat command failed. The `problems` attribute says what. |
+| `sensor.…_outdoor_temperature`, `…_forecast_high`, `…_forecast_low` | What Remote Comfort reads from your weather entity. |
+| `sensor.…_setup_check` + `button.…_run_setup_check` | Diagnostic. Everything looks good / Working, with warnings / Needs attention. See below. |
+| `sensor.<zone>_zone_thermostat` | Diagnostic. Which thermostat the zone controls, with that thermostat's mode, reading and setpoint. |
+| `sensor.<zone>_zone_requested_setpoint` | The setpoint Remote Comfort wants for that zone right now. |
+| `sensor.<zone>_zone_activity` | Plain English: "Comfort for Office (rooms)", "Not in use right now, relaxed", "Closed to favor Second floor (setback)", "Switched to heat"... |
+
+## Checking it works
+
+Open **Settings → Devices & services → Remote Comfort**:
+
+- **The Remote Comfort device** shows the status, the outdoor temperature and forecast it's reading, and the targets.
+  - Press **Run setup check** for a ✅ / ⚠️ / ❌ report in your notifications: the weather and forecast, each thermostat it controls (what it reads, what Remote Comfort wants, and why), every room sensor, and anything missing or misconfigured.
+  - The **Setup check** sensor keeps the same result up to date.
+- **Each zone's device** (for example *Second floor zone*) shows the thermostat it controls, the requested setpoint, the comfort temperature, and an *Activity* line saying what it's doing and why.
 
 See [`examples/dashboard.yaml`](examples/dashboard.yaml) for a dashboard that plots rooms by floor.
 

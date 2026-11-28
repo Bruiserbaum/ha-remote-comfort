@@ -41,7 +41,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, State
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import floor_registry as fr, issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -331,6 +331,7 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                     thermostat_temp=self._temperature(state, attrs.get(ATTR_CURRENT_TEMPERATURE)),
                     compensate=bool(sub.data.get(CONF_COMPENSATE, True)),
                     changeover=bool(sub.data.get("changeover", True)),
+                    roles=_roles(sub.data.get("used_for")),
                     min_temp=min_temp,
                     max_temp=max_temp,
                     step=step if step and step > 0 else default_step,
@@ -597,6 +598,158 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                     )
             except Exception as err:  # noqa: BLE001
                 LOGGER.warning("Could not send notification via notify.%s: %s", service, err)
+
+    # ----------------------------------------------------------- setup check
+    async def async_run_setup_check(self) -> tuple[str, list[str]]:
+        """Re-read everything now (forecast included) and post a report."""
+        self.weather_updated = None
+        self._forecast_attempt = None
+        await self.async_refresh()
+        level, lines = self.setup_report()
+        title = {"ok": "✅ Remote Comfort: everything looks good",
+                 "warning": "⚠️ Remote Comfort: working, with warnings",
+                 "problem": "❌ Remote Comfort: needs attention"}[level]
+        try:
+            await self.hass.services.async_call(
+                "persistent_notification", "create",
+                {"title": title, "message": "\n".join(lines),
+                 "notification_id": f"{DOMAIN}_{self.config_entry.entry_id}_setup_check"},
+                blocking=True,
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("Could not post setup check: %s", err)
+        return level, lines
+
+    def setup_report(self) -> tuple[str, list[str]]:
+        """What Remote Comfort can see and control, as ✅/⚠️/❌ lines."""
+        ok, warn, bad = "✅", "⚠️", "❌"
+        lines: list[str] = []
+        worst = 0
+
+        def add(mark: str, text: str) -> None:
+            nonlocal worst
+            worst = max(worst, {ok: 0, warn: 1, bad: 2}[mark])
+            lines.append(f"{mark} {text}")
+
+        u = "°" + ("C" if self.unit == UnitOfTemperature.CELSIUS else "F")
+
+        def t(value: float | None) -> str:
+            return "?" if value is None else f"{value:g}{u}"
+
+        opts = self.options
+        d = self.data
+
+        lines.append("**Control**")
+        if not self.last_update_success:
+            add(bad, f"Last update failed: {self.last_exception}")
+        elif d is not None:
+            add(ok, f"Running. Now: **{d.period.value}** ({d.day_type.value} day), "
+                    f"targets cool {t(d.cool_target)} / heat {t(d.heat_target)}")
+        if not self.enabled:
+            add(warn, "Thermostat control is switched off: nothing is sent (house guard still active)")
+        if self.mode is not Mode.AUTO:
+            add(warn, f"Mode is forced to **{self.mode.value}** (not following the schedule)")
+        if self.failsafe_active:
+            add(bad, "Failsafe is active: thermostats are at the failsafe setpoints")
+
+        lines.append("")
+        lines.append("**Weather**")
+        weather_entity = opts.get(CONF_WEATHER)
+        if not weather_entity:
+            add(warn, "No weather entity: pre-cooling, cold-day recovery and heat/cool lockouts are off. "
+                      "Add one under Configure → General.")
+        else:
+            state = self.hass.states.get(weather_entity)
+            if state is None or state.state in _BAD_STATES:
+                add(bad, f"{weather_entity} is {'missing' if state is None else state.state}")
+            else:
+                add(ok, f"{weather_entity}: {state.state}, {t(self.weather.current)} outside")
+            if self.weather_updated is not None:
+                add(ok, f"Forecast next 18 h: high {t(self.weather.high)}, low {t(self.weather.low)}")
+            else:
+                add(bad, "Could not get a forecast from the weather entity")
+
+        presence = opts.get(CONF_PRESENCE) or []
+        if presence:
+            lines.append("")
+            lines.append("**Presence**")
+            for entity_id in presence:
+                state = self.hass.states.get(entity_id)
+                if state is None or state.state in _BAD_STATES:
+                    add(warn, f"{entity_id} is {'missing' if state is None else state.state}")
+                else:
+                    add(ok, f"{entity_id}: {state.state}")
+
+        zones = self._subentries(SUBENTRY_ZONE)
+        rooms = self._subentries(SUBENTRY_ROOM)
+        lines.append("")
+        lines.append("**Zones (thermostats it controls)**")
+        if not zones:
+            add(bad, "No HVAC zones yet: nothing is being controlled. Open Settings → Devices & services → "
+                     "Remote Comfort and click **Add HVAC zone** for each thermostat.")
+        for sub in zones:
+            entity_id = sub.data.get(CONF_CLIMATE)
+            state = self.hass.states.get(entity_id) if entity_id else None
+            if state is None or state.state in _BAD_STATES:
+                add(bad, f"**{sub.title}** → {entity_id}: {'not found' if state is None else state.state}")
+                continue
+            dec = d.zones.get(sub.subentry_id) if d else None
+            reading = self._temperature(state, state.attributes.get(ATTR_CURRENT_TEMPERATURE))
+            want = ""
+            if dec is not None:
+                if dec.temperature is not None:
+                    want = f", wants {t(dec.temperature)}"
+                elif dec.target_low is not None:
+                    want = f", wants {t(dec.target_low)}–{t(dec.target_high)}"
+            floor = self._floor_name(sub.data.get(CONF_FLOOR))
+            where = ", ".join(x for x in (floor, sub.data.get(CONF_UNIT)) if x)
+            mark = ok if reading is not None else warn
+            add(mark, f"**{sub.title}**{f' ({where})' if where else ''} → {entity_id}: "
+                      f"{state.state}, reads {t(reading)}{want}")
+            if dec is not None:
+                lines.append(f"    ↳ {dec.reason}")
+            if state.state == "off" and dec is not None and not dec.hvac_mode:
+                add(warn, f"{sub.title} thermostat is off, so it isn't being controlled (house guard still watches it)")
+            if sub.subentry_id in self.holds:
+                add(warn, f"{sub.title}: manual change detected, holding until the next period")
+            in_zone = [r for r in rooms if r.data.get(CONF_ZONE) == sub.subentry_id]
+            if not in_zone:
+                used = ", ".join(sub.data.get("used_for") or []) or "everything"
+                lines.append(f"    ↳ No rooms added; uses the thermostat's own reading. In this zone: {used}")
+
+        if rooms:
+            lines.append("")
+            lines.append("**Rooms (temperature sensors)**")
+            zone_ids = {z.subentry_id for z in zones}
+            for sub in rooms:
+                room = self.rooms.get(sub.subentry_id)
+                if sub.data.get(CONF_ZONE) not in zone_ids:
+                    add(bad, f"**{sub.title}** points at a zone that no longer exists; edit the room")
+                    continue
+                sensors = sub.data.get(CONF_SENSORS) or []
+                states = {e: self.sensor_status.get(e, "unknown") for e in sensors}
+                good = [e for e, st in states.items() if st == "ok"]
+                mark = ok if len(good) == len(sensors) else (warn if good else bad)
+                detail = ", ".join(f"{e} ({st})" for e, st in states.items() if st != "ok")
+                add(mark, f"**{sub.title}** ({sub.data.get(CONF_ROLE)}): {t(room.temperature if room else None)} "
+                          f"from {len(good)}/{len(sensors)} sensors" + (f"; {detail}" if detail else ""))
+
+        if d is not None and (d.guarded or d.changeover):
+            lines.append("")
+            lines.append("**Safety & changeover**")
+            for name in d.guarded:
+                add(warn, f"House guard is active for {name}")
+            for unit, status in d.changeover.items():
+                lines.append(f"• {unit}: {status}")
+
+        level = ("ok", "warning", "problem")[worst]
+        return level, lines
+
+    def _floor_name(self, floor_id: str | None) -> str | None:
+        if not floor_id:
+            return None
+        floor = fr.async_get(self.hass).async_get_floor(floor_id)
+        return floor.name if floor else None
 
     # ------------------------------------------------------------- failsafe
     async def _async_watchdog(self, _now: datetime | None = None) -> None:
@@ -885,6 +1038,17 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
             await self._store.async_save(state)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Could not save state")
+
+
+def _roles(value: Any) -> set[Role] | None:
+    """Zone 'what's in this zone' setting -> roles (None = everything)."""
+    roles = set()
+    for item in value or []:
+        try:
+            roles.add(Role(item))
+        except ValueError:
+            continue
+    return roles or None
 
 
 def _differs(current: tuple, desired: tuple, tolerance: float = _TOLERANCE) -> bool:

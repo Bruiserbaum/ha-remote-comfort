@@ -392,3 +392,50 @@ async def test_heat_pump_changeover_end_to_end(hass: HomeAssistant, freezer) -> 
     assert set_temp[-1].data == {"entity_id": "climate.hp", "temperature": 69}
     status = hass.states.get("sensor.remote_comfort_home_status")
     assert status.attributes["changeover"] == {"Main unit": "heat"}
+
+
+async def test_setup_check_reports_what_it_sees(hass: HomeAssistant, freezer) -> None:
+    freezer.move_to(MONDAY_4PM)
+    async_mock_service(hass, "climate", "set_temperature")
+    notes = async_mock_service(hass, "persistent_notification", "create")
+
+    async def forecasts(call):
+        return {"weather.home": {"forecast": [
+            {"datetime": "2026-11-23T18:00:00-08:00", "temperature": 52},
+            {"datetime": "2026-11-24T06:00:00-08:00", "temperature": 38}]}}
+
+    from homeassistant.core import SupportsResponse
+    hass.services.async_register("weather", "get_forecasts", forecasts, supports_response=SupportsResponse.ONLY)
+    hass.states.async_set("weather.home", "cloudy", {"temperature": 50})
+    house_states(hass, up=72, down=71)
+    sensor(hass, "sensor.office_b", "unavailable")
+    await setup(hass, HOUSE, weather_entity="weather.home")
+
+    # It can tell the weather
+    assert hass.states.get("sensor.remote_comfort_home_outdoor_temperature").state == "50.0"
+    assert hass.states.get("sensor.remote_comfort_home_forecast_high").state == "52.0"
+    assert hass.states.get("sensor.remote_comfort_home_forecast_low").state == "38.0"
+    # It shows which thermostat each zone controls and what it wants
+    assert hass.states.get("sensor.upstairs_zone_thermostat").state == "climate.up"
+    assert hass.states.get("sensor.upstairs_zone_thermostat").attributes["current_temperature"] == 72
+    assert hass.states.get("sensor.upstairs_zone_requested_setpoint").state == "74.0"
+    assert hass.states.get("sensor.upstairs_zone_activity").state.startswith("Comfort for Office")
+
+    await hass.services.async_call("button", "press",
+                                   {"entity_id": "button.remote_comfort_home_run_setup_check"}, blocking=True)
+    report = notes[-1].data["message"]
+    assert "⚠️" in notes[-1].data["title"]  # one office sensor is down
+    assert "✅ weather.home: cloudy, 50°F outside" in report
+    assert "✅ Forecast next 18 h: high 52°F, low 38°F" in report
+    assert "**Upstairs** (Main unit) → climate.up: cool, reads 72°F, wants 74°F" in report
+    assert "sensor.office_b (unavailable)" in report
+    assert hass.states.get("sensor.remote_comfort_home_setup_check").state == "warning"
+
+
+async def test_setup_check_without_zones_says_what_to_do(hass: HomeAssistant, freezer) -> None:
+    freezer.move_to(MONDAY_4PM)
+    entry = await setup(hass, [])
+    level, lines = entry.runtime_data.setup_report()
+    assert level == "problem"
+    assert any("Add HVAC zone" in line for line in lines)
+    assert any("No weather entity" in line for line in lines)

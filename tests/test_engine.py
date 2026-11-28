@@ -516,3 +516,18 @@ def test_changeover_state_survives_restart():
     e2.import_state(e.export_state())
     assert e2.owed_modes() == {"hp": "heat"}
     assert e2.modes["zone:hp"].pending == "heat"
+
+
+# ---------------------------------------------------- zone "what's in it"
+def test_sleeping_floor_without_rooms_gets_priority_at_night():
+    up = Zone("up", "Second floor", "Main unit", "cool", 76, compensate=False, roles={Role.BEDROOM})
+    down = Zone("down", "First floor", "Main unit", "cool", 70, compensate=False, roles={Role.LIVING, Role.OTHER})
+    e = Engine()
+    d = run(e, at(0, 23), [up, down], [])  # sleep
+    p = Prefs()
+    assert d.zones["up"].in_use and d.zones["up"].temperature == p.sleep_cool
+    assert not d.zones["down"].in_use
+    assert d.zones["down"].suppressed  # air goes upstairs to the bedrooms
+    # During the day the living floor is the priority and upstairs is relaxed.
+    d = run(Engine(), at(0, 18), [up, down], [])
+    assert d.zones["down"].in_use and d.zones["up"].temperature == p.comfort_cool + p.idle_zone_offset

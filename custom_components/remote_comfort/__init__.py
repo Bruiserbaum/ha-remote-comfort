@@ -13,6 +13,7 @@ from .coordinator import STORAGE_VERSION, RemoteComfortCoordinator
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.NUMBER,
     Platform.SELECT,
     Platform.SENSOR,

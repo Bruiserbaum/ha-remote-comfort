@@ -196,6 +196,9 @@ class Zone:
     floor: str | None = None
     hvac_modes: list[str] | None = None  # supported modes, if known
     changeover: bool = True  # may switch between heat and cool automatically
+    # What the zone serves, used when no rooms are set up for it
+    # (e.g. {"bedroom"} for an upstairs where you sleep). None = everything.
+    roles: set[Role] | None = None
 
 
 @dataclass(slots=True)
@@ -238,6 +241,7 @@ class ZoneDecision:
     target_high: float | None = None
     hvac_mode: str | None = None  # mode to set, when we change it
     suppressed: bool = False
+    in_use: bool = False  # serves rooms that matter right now
     guard: bool = False  # house guard is forcing this zone
     reason: str = ""
 
@@ -549,8 +553,8 @@ class Engine:
 
     def _zone_comfort(
         self, inp: Inputs, period: Period, zone: Zone, cool: float, heat: float
-    ) -> tuple[float | None, str, list[str], bool, float, float]:
-        """(comfort temp, source, rooms used, idle, zone cool target, zone heat target)."""
+    ) -> tuple[float | None, str, list[str], bool, bool, float, float]:
+        """(comfort, source, rooms used, idle, in use, zone cool target, zone heat target)."""
         p = inp.prefs
         roles = ACTIVE_ROLES.get(period)
         rooms = [r for r in inp.rooms if r.zone_id == zone.zone_id]
@@ -569,12 +573,21 @@ class Engine:
         comfort = round(fmean(readings), 2) if readings else None
         if comfort is None:
             source = "none"
-        idle = bool(roles is not None and rooms and not active)
+        if rooms:
+            idle = bool(roles is not None and not active)
+            in_use = bool(roles is not None and active and source == "rooms")
+        elif zone.roles:
+            # No rooms set up: the zone's own "what's in this zone" decides.
+            idle = bool(roles is not None and not (zone.roles & roles))
+            in_use = bool(roles is not None and zone.roles & roles)
+            names = sorted(r.value for r in zone.roles & roles) if in_use and roles else []
+        else:
+            idle, in_use = False, False
         z_cool, z_heat = cool, heat
         if idle:
             z_cool += p.idle_zone_offset
             z_heat -= p.idle_zone_offset
-        return comfort, source, names, idle, z_cool, z_heat
+        return comfort, source, names, idle, in_use, z_cool, z_heat
 
     def _effective_mode(self, zone: Zone) -> str:
         """The mode a zone is really in, seeing through 'off' that we caused."""
@@ -599,7 +612,7 @@ class Engine:
         overrides = overrides or {}
         out: dict[str, ZoneDecision] = {}
         for zone in inp.zones:
-            comfort, source, names, idle, z_cool, z_heat = self._zone_comfort(
+            comfort, source, names, idle, in_use, z_cool, z_heat = self._zone_comfort(
                 inp, period, zone, cool, heat
             )
             sup = self.suppressed.get(zone.zone_id)
@@ -623,7 +636,12 @@ class Engine:
                     min(p.compensation_limit, zone.thermostat_temp - comfort),
                 )
 
-            reason = f"{'Idle zone, relaxed' if idle else 'Comfort'} from {source}"
+            if idle:
+                reason = "Not in use right now, relaxed"
+            elif names:
+                reason = f"Comfort for {', '.join(names)} ({source})"
+            else:
+                reason = f"Comfort from {source}"
             dec = ZoneDecision(
                 zone_id=zone.zone_id,
                 name=zone.name,
@@ -633,6 +651,7 @@ class Engine:
                 direction=direction,
                 target=None,
                 demand=None,
+                in_use=in_use,
                 reason=reason,
             )
             if direction == "cool":
@@ -789,7 +808,7 @@ class Engine:
 
             need_heat = need_cool = False
             for z in on_zones:
-                comfort, _, _, _, z_cool, z_heat = self._zone_comfort(inp, period, z, cool, heat)
+                comfort, _, _, _, _, z_cool, z_heat = self._zone_comfort(inp, period, z, cool, heat)
                 if comfort is None:
                     continue
                 need_heat |= comfort <= z_heat - p.changeover_delta
@@ -1033,7 +1052,7 @@ class Engine:
                     continue
                 # Occupied zones are only closed once they're at/below target;
                 # idle zones may drift up to the safety margin.
-                limit = 0 if dec.active_rooms and dec.comfort_source == "rooms" else p.balance_safety - 1
+                limit = 0 if dec.in_use else p.balance_safety - 1
                 if dec.demand > limit:
                     continue
                 zone = zones_by_id[dec.zone_id]
