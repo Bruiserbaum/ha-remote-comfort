@@ -38,6 +38,15 @@ Part of [BaumHome](https://github.com/Bruiserbaum/BaumHome), a collection of my 
 
 HACS → ⋮ → **Custom repositories** → add `https://github.com/Bruiserbaum/ha-remote-comfort`, category **Integration**. Download **Remote Comfort**, then restart Home Assistant.
 
+### Updating
+
+New versions are published as [GitHub releases](https://github.com/Bruiserbaum/ha-remote-comfort/releases). The Marketplace checks for them periodically.
+
+1. When one is available, it appears under **Settings → Updates**, and as *update available* in **Settings → Marketplace → Installed**.
+2. Click **Update** (or open Remote Comfort in the Marketplace and download the latest version), then **restart Home Assistant**. The new code only loads on restart.
+
+Your settings, zones and rooms are kept across updates. Check the release notes: new settings appear under **Configure** with sensible defaults.
+
 ### Manual
 
 Copy `custom_components/remote_comfort` into your HA `config/custom_components/` folder and restart.
