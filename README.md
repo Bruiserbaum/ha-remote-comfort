@@ -28,14 +28,15 @@ Part of [BaumHome](https://github.com/Bruiserbaum/BaumHome), a collection of my 
 
 ## Install
 
-### HACS (custom repository)
+### Marketplace (Home Assistant 2026.11 and newer)
 
-[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Bruiserbaum&repository=ha-remote-comfort&category=integration)
+1. **Settings → Marketplace → Add from link**. Paste `https://github.com/Bruiserbaum/ha-remote-comfort` and set the type to **Integration**. Adding a link needs a GitHub sign-in.
+2. Search the Marketplace for **Remote Comfort**, open it, and click **Download**.
+3. Restart Home Assistant.
 
-Click the button, or:
+### HACS (Home Assistant before 2026.11)
 
-1. HACS → ⋮ → **Custom repositories** → add `https://github.com/Bruiserbaum/ha-remote-comfort`, category **Integration**.
-2. Install **Remote Comfort**, then restart Home Assistant.
+HACS → ⋮ → **Custom repositories** → add `https://github.com/Bruiserbaum/ha-remote-comfort`, category **Integration**. Download **Remote Comfort**, then restart Home Assistant.
 
 ### Manual
 
