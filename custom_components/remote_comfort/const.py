@@ -77,6 +77,9 @@ _COMMON_DEFAULTS: dict[str, object] = {
     "sensor_max_age": 240,
     "guard_enabled": True,
     "guard_switch_mode": True,
+    "changeover_enabled": True,
+    "changeover_min_minutes": 60,
+    "changeover_pause_minutes": 5,
 }
 
 _F_DEFAULTS: dict[str, float] = {
@@ -107,6 +110,9 @@ _F_DEFAULTS: dict[str, float] = {
     "guard_margin": 2,
     "failsafe_heat": 66,
     "failsafe_cool": 76,
+    "changeover_delta": 2,
+    "heat_lockout": 70,
+    "cool_lockout": 55,
 }
 
 _C_DEFAULTS: dict[str, float] = {
@@ -137,6 +143,9 @@ _C_DEFAULTS: dict[str, float] = {
     "guard_margin": 1,
     "failsafe_heat": 19,
     "failsafe_cool": 24.5,
+    "changeover_delta": 1,
+    "heat_lockout": 21,
+    "cool_lockout": 13,
 }
 
 

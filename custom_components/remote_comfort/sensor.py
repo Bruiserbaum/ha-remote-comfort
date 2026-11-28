@@ -65,6 +65,7 @@ class StatusSensor(RemoteComfortEntity, SensorEntity):
             "outdoor_temperature": w.current,
             "return_lead_minutes": d.return_lead,
             "guard_active": d.guarded,
+            "changeover": d.changeover,
             "failsafe_active": self.coordinator.failsafe_active,
             "occupied": self.coordinator.occupied,
             "held_zones": [

@@ -363,3 +363,32 @@ async def test_zones_switched_back_on_at_shutdown(hass: HomeAssistant, freezer) 
     climate(hass, "climate.down", 73.5, 74, mode="off")
     await entry.runtime_data.async_on_stop()
     assert set_mode[-1].data == {"entity_id": "climate.down", "hvac_mode": "cool"}
+
+
+async def test_heat_pump_changeover_end_to_end(hass: HomeAssistant, freezer) -> None:
+    freezer.move_to("2026-11-23 09:00:00-08:00")  # remote day, working
+    set_temp = async_mock_service(hass, "climate", "set_temperature")
+    set_mode = async_mock_service(hass, "climate", "set_hvac_mode")
+
+    def hp(mode, temp=63):
+        hass.states.async_set("climate.hp", mode, {
+            "current_temperature": temp, "temperature": 74, "min_temp": 45, "max_temp": 95,
+            "target_temp_step": 1, "hvac_modes": ["off", "cool", "heat"]})
+
+    hp("cool")
+    entry = await setup(hass, [zone("hp", "Heat pump", "climate.hp")], changeover_min_minutes=30)
+    c = entry.runtime_data
+    assert not set_mode
+    freezer.tick(timedelta(minutes=31))
+    await c.async_refresh()
+    assert set_mode[-1].data == {"entity_id": "climate.hp", "hvac_mode": "off"}
+    hp("off")
+    # HA shuts down mid-pause: the zone is put straight into heat.
+    await c.async_on_stop()
+    assert set_mode[-1].data == {"entity_id": "climate.hp", "hvac_mode": "heat"}
+    hp("heat")
+    freezer.tick(timedelta(minutes=5))
+    await c.async_refresh()
+    assert set_temp[-1].data == {"entity_id": "climate.hp", "temperature": 69}
+    status = hass.states.get("sensor.remote_comfort_home_status")
+    assert status.attributes["changeover"] == {"Main unit": "heat"}

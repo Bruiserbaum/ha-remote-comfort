@@ -330,6 +330,7 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                     hvac_mode=state.state,
                     thermostat_temp=self._temperature(state, attrs.get(ATTR_CURRENT_TEMPERATURE)),
                     compensate=bool(sub.data.get(CONF_COMPENSATE, True)),
+                    changeover=bool(sub.data.get("changeover", True)),
                     min_temp=min_temp,
                     max_temp=max_temp,
                     step=step if step and step > 0 else default_step,
@@ -524,6 +525,7 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                 mode=self.mode if self.enabled else Mode.PAUSED,
                 day_override=self.day_override,
                 configured_zone_ids={s.subentry_id for s in self._subentries(SUBENTRY_ZONE)},
+                held_zone_ids=set(self.holds),
             )
         )
         if previous is not None and previous != decision.period:
@@ -636,9 +638,12 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                 attrs = state.attributes
                 modes = [str(m) for m in attrs.get("hvac_modes") or []]
                 mode = state.state
-                sup = self.engine.suppressed.get(sub.subentry_id)
-                if mode == "off" and sup is not None:
-                    mode = sup.prev_mode  # we switched it off: switch it back on
+                try:
+                    owed = self.engine.owed_modes().get(sub.subentry_id)
+                except Exception:  # noqa: BLE001 - the engine may be what's broken
+                    owed = None
+                if mode == "off" and owed:
+                    mode = owed  # we switched it off: switch it back on
                 temp = self._temperature(state, attrs.get(ATTR_CURRENT_TEMPERATURE))
                 if guard_on and temp is not None and (not modes or "heat" in modes) \
                         and temp <= guard_min and mode not in ("heat", "heat_cool", "auto"):
@@ -667,12 +672,12 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                         **{ATTR_TARGET_TEMP_LOW: fit(heat), ATTR_TARGET_TEMP_HIGH: fit(cool)},
                     )
                 self._commanded.pop(sub.subentry_id, None)
+                try:
+                    self.engine.settle(sub.subentry_id)
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as err:  # noqa: BLE001
                 LOGGER.error("Failsafe could not set %s: %s", entity_id, err)
-        try:
-            self.engine.suppressed.clear()
-        except Exception:  # noqa: BLE001
-            pass
         self.failsafe_active = True
         self._failsafe_at = time.monotonic()
         await self._notify(
@@ -752,7 +757,8 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
             except Exception as err:  # noqa: BLE001 - one bad thermostat must not stop the others
                 LOGGER.warning("Could not update %s: %s", entity_id, err)
                 self._call_failures[zone_id] = str(err) or type(err).__name__
-                if dec.hvac_mode and dec.hvac_mode != "off" and zone_id not in self.engine.suppressed:
+                owed = zone_id in self.engine.owed_modes()
+                if dec.hvac_mode and dec.hvac_mode != "off" and state.state == "off" and not owed:
                     # Switching a zone back on failed: keep the record and retry.
                     self.engine.suppressed[zone_id] = _Suppression(
                         since=dt_util.now() - timedelta(days=1), prev_mode=dec.hvac_mode
@@ -861,19 +867,19 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
             )
 
     async def async_release_all(self) -> None:
-        """Turn zones we switched off back on (used on unload)."""
-        for zone_id, sup in list(self.engine.suppressed.items()):
+        """Turn zones we switched off (balancing, changeover pause) back on."""
+        for zone_id, mode in self.engine.owed_modes().items():
             entity_id = self.climate_entity(zone_id)
             state = self.hass.states.get(entity_id) if entity_id else None
             if state is None or state.state in _BAD_STATES:
                 continue  # keep the record; restored when it comes back
-            if state.state == "off" and sup.prev_mode != "off":
+            if state.state == "off" and mode != "off":
                 try:
-                    await self._call("set_hvac_mode", entity_id, hvac_mode=sup.prev_mode)
+                    await self._call("set_hvac_mode", entity_id, hvac_mode=mode)
                 except Exception as err:  # noqa: BLE001
                     LOGGER.warning("Could not restore %s: %s", entity_id, err)
                     continue
-            self.engine.suppressed.pop(zone_id, None)
+            self.engine.settle(zone_id)
         state = self.engine.export_state()
         try:
             await self._store.async_save(state)

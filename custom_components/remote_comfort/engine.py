@@ -163,6 +163,14 @@ class Prefs:
     guard_margin: float = 2  # must recover this far inside the limit to end
     guard_switch_mode: bool = True  # may switch an off/wrong-mode thermostat
 
+    # Automatic heat/cool changeover (thermostats without a heat/cool mode)
+    changeover_enabled: bool = True
+    changeover_delta: float = 2  # how far past the opposite target before switching
+    changeover_min_minutes: int = 60  # minimum time in a mode before switching again
+    changeover_pause_minutes: int = 5  # time in "off" between modes
+    heat_lockout: float = 70  # never switch to heat when it's this warm outside
+    cool_lockout: float = 55  # never switch to cool when it's this cold outside
+
 
 @dataclass(slots=True)
 class Room:
@@ -187,6 +195,7 @@ class Zone:
     step: float = 1.0
     floor: str | None = None
     hvac_modes: list[str] | None = None  # supported modes, if known
+    changeover: bool = True  # may switch between heat and cool automatically
 
 
 @dataclass(slots=True)
@@ -210,6 +219,8 @@ class Inputs:
     # All configured zones, including ones whose thermostat is unavailable.
     # Suppressions for unavailable zones are kept so they can be undone later.
     configured_zone_ids: set[str] | None = None
+    # Zones with a manual hold: never switched between heat and cool.
+    held_zone_ids: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -243,12 +254,28 @@ class Decision:
     reasons: list[str]
     zones: dict[str, ZoneDecision]
     guarded: list[str] = field(default_factory=list)  # zone names under guard
+    changeover: dict[str, str] = field(default_factory=dict)  # unit/zone -> status
 
 
 @dataclass(slots=True)
 class _Suppression:
     since: datetime
     prev_mode: str
+
+
+@dataclass(slots=True)
+class _ModeState:
+    """Heat/cool state of one HVAC unit (or a zone without a unit)."""
+
+    direction: str  # "cool" or "heat"
+    since: datetime
+    pending: str | None = None  # switching to this, after the pause
+    resume_at: datetime | None = None
+    # Zones we owe a mode: switched off for the pause, or told to switch and
+    # not yet confirmed. They are retried until the thermostat shows the mode.
+    zone_ids: list[str] = field(default_factory=list)
+    commanded_at: datetime | None = None
+    manual_period: str | None = None  # mode set by hand during this period
 
 
 @dataclass(slots=True)
@@ -265,6 +292,7 @@ class Engine:
         self.suppressed: dict[str, _Suppression] = {}
         self.cooldown_until: dict[str, datetime] = {}
         self.guarded: dict[str, _Guard] = {}
+        self.modes: dict[str, _ModeState] = {}
 
     def export_state(self) -> dict[str, dict[str, dict[str, str | None]]]:
         """Engine state in a JSON-friendly form (for persistence across restarts)."""
@@ -276,6 +304,17 @@ class Engine:
             "guarded": {
                 zone_id: {"direction": g.direction, "since": g.since.isoformat(), "prev_mode": g.prev_mode}
                 for zone_id, g in self.guarded.items()
+            },
+            "modes": {
+                key: {
+                    "direction": m.direction,
+                    "since": m.since.isoformat(),
+                    "pending": m.pending,
+                    "resume_at": m.resume_at.isoformat() if m.resume_at else None,
+                    "zone_ids": list(m.zone_ids),
+                    "manual_period": m.manual_period,
+                }
+                for key, m in self.modes.items()
             },
         }
 
@@ -298,6 +337,37 @@ class Engine:
                 continue
             if direction in ("cool", "heat"):
                 self.guarded[zone_id] = _Guard(direction, since, str(prev_mode) if prev_mode else None)
+        for key, item in (data.get("modes") or {}).items():
+            try:
+                direction = str(item["direction"])
+                since = datetime.fromisoformat(item["since"])
+                pending = item.get("pending")
+                resume_at = datetime.fromisoformat(item["resume_at"]) if item.get("resume_at") else None
+                zone_ids = [str(z) for z in item.get("zone_ids") or []]
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if direction in ("cool", "heat") and pending in (None, "cool", "heat"):
+                self.modes[key] = _ModeState(
+                    direction, since, pending, resume_at if pending else None,
+                    zone_ids, manual_period=item.get("manual_period"),
+                )
+
+    def owed_modes(self) -> dict[str, str]:
+        """Zones we switched off (balancing or a changeover) -> mode they belong in."""
+        owed = {zone_id: sup.prev_mode for zone_id, sup in self.suppressed.items()}
+        for state in self.modes.values():
+            for zone_id in state.zone_ids:
+                owed[zone_id] = state.pending or state.direction
+        return owed
+
+    def settle(self, zone_id: str) -> None:
+        """A zone was put back in its mode outside the normal cycle (shutdown, failsafe)."""
+        self.suppressed.pop(zone_id, None)
+        for state in self.modes.values():
+            if zone_id in state.zone_ids:
+                state.zone_ids.remove(zone_id)
+                if state.pending and not state.zone_ids:
+                    state.direction, state.pending, state.resume_at = state.pending, None, None
 
     def release_zone(self, zone_id: str, now: datetime, cooldown_minutes: int) -> None:
         """Forget a suppression (e.g. a person turned the zone back on)."""
@@ -389,10 +459,29 @@ class Engine:
         cool, heat = self._house_targets(inp, period, hot, cold, reasons)
 
         zones: dict[str, ZoneDecision] = {}
+        changeover: dict[str, str] = {}
         if period is not Period.PAUSED:
-            zones = self._zone_targets(inp, period, cool, heat)
+            overrides = self._changeover(inp, period, cool, heat, reasons, changeover)
+            zones = self._zone_targets(inp, period, cool, heat, overrides)
             self._balance(inp, period, zones, reasons)
         else:
+            # Never leave a zone off because of a changeover, even when paused.
+            present = {z.zone_id: z for z in inp.zones}
+            for state in self.modes.values():
+                if state.pending:
+                    state.direction, state.pending, state.resume_at = state.pending, None, None
+                    state.since = state.commanded_at = inp.now
+                for zone_id in list(state.zone_ids):
+                    zone = present.get(zone_id)
+                    if zone is None:
+                        continue  # unavailable: keep owing it
+                    if zone.hvac_mode == "off":
+                        zones[zone_id] = ZoneDecision(
+                            zone_id, zone.name, None, "none", [], None, None, None,
+                            hvac_mode=state.direction, reason="Finishing changeover",
+                        )
+                    else:
+                        state.zone_ids.remove(zone_id)
             # Hand back anything we closed.
             for zone in inp.zones:
                 if (sup := self.suppressed.pop(zone.zone_id, None)) is not None:
@@ -415,6 +504,7 @@ class Engine:
             reasons=reasons,
             zones=zones,
             guarded=guarded,
+            changeover=changeover,
         )
 
     def _house_targets(
@@ -457,39 +547,67 @@ class Engine:
             return "dual"
         return None
 
-    def _zone_targets(
-        self, inp: Inputs, period: Period, cool: float, heat: float
-    ) -> dict[str, ZoneDecision]:
+    def _zone_comfort(
+        self, inp: Inputs, period: Period, zone: Zone, cool: float, heat: float
+    ) -> tuple[float | None, str, list[str], bool, float, float]:
+        """(comfort temp, source, rooms used, idle, zone cool target, zone heat target)."""
         p = inp.prefs
         roles = ACTIVE_ROLES.get(period)
+        rooms = [r for r in inp.rooms if r.zone_id == zone.zone_id]
+        active = [r for r in rooms if roles is None or r.role in roles]
+        readings = [r.temperature for r in active if r.temperature is not None]
+        source = "rooms"
+        names = [r.name for r in active]
+        if not readings:
+            readings = [r.temperature for r in rooms if r.temperature is not None]
+            source = "all rooms"
+            names = [r.name for r in rooms]
+        if not readings and zone.thermostat_temp is not None:
+            readings = [zone.thermostat_temp]
+            source = "thermostat"
+            names = []
+        comfort = round(fmean(readings), 2) if readings else None
+        if comfort is None:
+            source = "none"
+        idle = bool(roles is not None and rooms and not active)
+        z_cool, z_heat = cool, heat
+        if idle:
+            z_cool += p.idle_zone_offset
+            z_heat -= p.idle_zone_offset
+        return comfort, source, names, idle, z_cool, z_heat
+
+    def _effective_mode(self, zone: Zone) -> str:
+        """The mode a zone is really in, seeing through 'off' that we caused."""
+        if zone.hvac_mode == "off":
+            sup = self.suppressed.get(zone.zone_id)
+            if sup is not None:
+                return sup.prev_mode
+            for state in self.modes.values():
+                if zone.zone_id in state.zone_ids:
+                    return state.pending or state.direction
+        return zone.hvac_mode
+
+    def _zone_targets(
+        self,
+        inp: Inputs,
+        period: Period,
+        cool: float,
+        heat: float,
+        overrides: dict[str, str] | None = None,
+    ) -> dict[str, ZoneDecision]:
+        p = inp.prefs
+        overrides = overrides or {}
         out: dict[str, ZoneDecision] = {}
         for zone in inp.zones:
-            rooms = [r for r in inp.rooms if r.zone_id == zone.zone_id]
-            active = [r for r in rooms if roles is None or r.role in roles]
-            readings = [r.temperature for r in active if r.temperature is not None]
-            source = "rooms"
-            names = [r.name for r in active]
-            if not readings:
-                readings = [r.temperature for r in rooms if r.temperature is not None]
-                source = "all rooms"
-                names = [r.name for r in rooms]
-            if not readings and zone.thermostat_temp is not None:
-                readings = [zone.thermostat_temp]
-                source = "thermostat"
-                names = []
-            comfort = round(fmean(readings), 2) if readings else None
-            if comfort is None:
-                source = "none"
-
+            comfort, source, names, idle, z_cool, z_heat = self._zone_comfort(
+                inp, period, zone, cool, heat
+            )
             sup = self.suppressed.get(zone.zone_id)
             mode = sup.prev_mode if sup and zone.hvac_mode == "off" else zone.hvac_mode
+            override = overrides.get(zone.zone_id)
+            if override is not None:
+                mode = override
             direction = self._direction(mode)
-
-            z_cool, z_heat = cool, heat
-            idle = roles is not None and rooms and not active
-            if idle:
-                z_cool += p.idle_zone_offset
-                z_heat -= p.idle_zone_offset
 
             # Bias the thermostat so the rooms that matter hit the target,
             # not wherever the thermostat happens to hang on the wall.
@@ -532,10 +650,191 @@ class Engine:
                 z_heat = min(z_heat, z_cool - p.min_gap)
                 dec.target_low = self._fit(zone, z_heat + bias, p)
                 dec.target_high = self._fit(zone, z_cool + bias, p)
+            elif override == "off":
+                dec.reason = "Changeover pause"
             else:
                 dec.reason = f"Thermostat is {zone.hvac_mode}; not controlling"
+            if override is not None and override != zone.hvac_mode:
+                dec.hvac_mode = override
+                if override != "off":
+                    dec.reason = f"Switched to {override}"
             out[zone.zone_id] = dec
         return out
+
+    # --------------------------------------------------------------- changeover
+    def _changeover(
+        self,
+        inp: Inputs,
+        period: Period,
+        cool: float,
+        heat: float,
+        reasons: list[str],
+        status: dict[str, str],
+    ) -> dict[str, str]:
+        """Pick heat or cool for thermostats that can't do both at once.
+
+        Zones on the same HVAC unit switch together. Returns zone -> mode to set.
+        """
+        p = inp.prefs
+        now = inp.now
+        grace = timedelta(minutes=5)
+        overrides: dict[str, str] = {}
+        groups: dict[str, list[Zone]] = {}
+        for zone in inp.zones:
+            key = f"unit:{zone.unit}" if zone.unit else f"zone:{zone.zone_id}"
+            groups.setdefault(key, []).append(zone)
+        if inp.configured_zone_ids is not None:
+            # Forget units whose zones were all removed (keep ones merely unavailable).
+            for key in list(self.modes):
+                st = self.modes[key]
+                if key.startswith("zone:") and key[5:] not in inp.configured_zone_ids:
+                    self.modes.pop(key)
+                elif st.pending:
+                    st.zone_ids = [z for z in st.zone_ids if z in inp.configured_zone_ids]
+
+        for key, members in groups.items():
+            label = key.split(":", 1)[1] if key.startswith("unit:") else members[0].name
+            if any(z.zone_id in self.guarded for z in members):
+                status[label] = "house guard in control"
+                continue
+            st = self.modes.get(key)
+
+            # --- in the middle of a switch: pause, then the new mode
+            if st is not None and st.pending:
+                ours = [z for z in members if z.zone_id in st.zone_ids]
+                interfered = [
+                    z for z in ours
+                    if z.hvac_mode not in ("off", st.pending)
+                    and (st.commanded_at is None or now - st.commanded_at > grace)
+                ]
+                if interfered:
+                    st.direction = interfered[0].hvac_mode if interfered[0].hvac_mode in ("cool", "heat") else st.direction
+                    # Zones still off from our pause go back to the mode they had.
+                    for z in ours:
+                        if z.hvac_mode == "off":
+                            overrides[z.zone_id] = st.direction
+                    st.pending, st.resume_at = None, None
+                    st.zone_ids = [z.zone_id for z in ours if z.hvac_mode == "off"]
+                    st.commanded_at = now
+                    st.since, st.manual_period = now, period.value
+                    status[label] = "mode changed by hand; automatic changeover paused"
+                    reasons.append(f"{label}: mode changed by hand during changeover; leaving it")
+                    continue
+                if st.resume_at is None or now >= st.resume_at:
+                    for z in ours:
+                        overrides[z.zone_id] = st.pending
+                    reasons.append(f"{label}: switched to {st.pending}")
+                    # zone_ids stay until each thermostat confirms the new mode.
+                    st.direction, st.pending, st.resume_at = st.pending, None, None
+                    st.since = st.commanded_at = now
+                    status[label] = f"{st.direction} (just switched)"
+                else:
+                    for z in ours:
+                        overrides[z.zone_id] = "off"
+                    left = max(1, int((st.resume_at - now).total_seconds() // 60))
+                    status[label] = f"pausing before {st.pending} ({left} min)"
+                    reasons.append(f"{label}: off for {left} more min before switching to {st.pending}")
+                continue
+
+            # --- after a switch: make sure every thermostat really changed mode
+            if st is not None and st.zone_ids:
+                retry = False
+                for z in members:
+                    if z.zone_id not in st.zone_ids:
+                        continue
+                    if z.hvac_mode != "off":
+                        st.zone_ids.remove(z.zone_id)  # confirmed (or changed by hand: handled below)
+                    elif st.commanded_at is None or now - st.commanded_at > grace:
+                        overrides[z.zone_id] = st.direction
+                        retry = True
+                if retry:
+                    st.commanded_at = now
+                    reasons.append(f"{label}: thermostat didn't switch to {st.direction}; retrying")
+
+            modes = {z.zone_id: self._effective_mode(z) for z in members}
+            if any(m in ("heat_cool", "auto") for m in modes.values()):
+                status[label] = "thermostat handles heat/cool itself"
+                continue
+            running = {m for m in modes.values() if m in ("cool", "heat")}
+            if len(running) != 1:
+                status[label] = "off" if not running else "mixed modes; leaving alone"
+                continue
+            current = next(iter(running))
+            on_zones = [z for z in members if modes[z.zone_id] == current]
+
+            if st is None:
+                st = self.modes[key] = _ModeState(current, now)
+            elif st.direction != current:
+                if st.commanded_at is not None and now - st.commanded_at < grace:
+                    # Thermostat hasn't caught up with our switch yet: repeat it.
+                    for z in on_zones:
+                        overrides[z.zone_id] = st.direction
+                    status[label] = f"{st.direction} (waiting for thermostat)"
+                    continue
+                st.direction, st.since, st.manual_period = current, now, period.value
+                st.commanded_at = None
+                reasons.append(f"{label}: mode changed to {current} by hand; leaving it until the next period")
+            if st.manual_period is not None:
+                if st.manual_period == period.value:
+                    status[label] = f"{current} (set by hand)"
+                    continue
+                st.manual_period = None
+
+            status[label] = current
+            if not p.changeover_enabled or not all(z.changeover for z in members):
+                continue
+            if any(z.zone_id in inp.held_zone_ids for z in members):
+                status[label] = f"{current} (manual hold)"
+                continue
+
+            need_heat = need_cool = False
+            for z in on_zones:
+                comfort, _, _, _, z_cool, z_heat = self._zone_comfort(inp, period, z, cool, heat)
+                if comfort is None:
+                    continue
+                need_heat |= comfort <= z_heat - p.changeover_delta
+                need_cool |= comfort >= z_cool + p.changeover_delta
+            want = None
+            if current == "cool" and need_heat and not need_cool:
+                want = "heat"
+            elif current == "heat" and need_cool and not need_heat:
+                want = "cool"
+            if want is None:
+                continue
+            if any(z.hvac_modes is not None and want not in z.hvac_modes for z in on_zones):
+                status[label] = f"{current} (needs {want}, but the thermostat can't)"
+                continue
+            outdoor = inp.weather.current
+            if outdoor is not None and want == "heat" and outdoor >= p.heat_lockout:
+                status[label] = f"{current} (heat locked out: {outdoor:g}° outside)"
+                continue
+            if outdoor is not None and want == "cool" and outdoor <= p.cool_lockout:
+                status[label] = f"{current} (cooling locked out: {outdoor:g}° outside)"
+                continue
+            wait = st.since + timedelta(minutes=p.changeover_min_minutes) - now
+            if wait > timedelta(0):
+                left = max(1, int(wait.total_seconds() // 60))
+                status[label] = f"{current} (needs {want}; can switch in {left} min)"
+                continue
+
+            for z in on_zones:
+                self.suppressed.pop(z.zone_id, None)  # balancing restarts in the new mode
+            if p.changeover_pause_minutes > 0:
+                st.pending = want
+                st.resume_at = now + timedelta(minutes=p.changeover_pause_minutes)
+                st.zone_ids = [z.zone_id for z in on_zones]
+                st.commanded_at = now
+                for z in on_zones:
+                    overrides[z.zone_id] = "off"
+                status[label] = f"pausing before {want} ({p.changeover_pause_minutes} min)"
+                reasons.append(f"{label}: switching from {current} to {want}")
+            else:
+                st.direction, st.since, st.commanded_at = want, now, now
+                for z in on_zones:
+                    overrides[z.zone_id] = want
+                status[label] = f"{want} (just switched)"
+                reasons.append(f"{label}: switched from {current} to {want}")
+        return overrides
 
     @staticmethod
     def _fit(zone: Zone, value: float, p: Prefs) -> float:
@@ -603,8 +902,11 @@ class Engine:
 
             # Guard is active for this zone.
             active.append(zone.name)
-            sup = self.suppressed.pop(zone.zone_id, None)
-            mode = sup.prev_mode if sup is not None and zone.hvac_mode == "off" else zone.hvac_mode
+            mode = self._effective_mode(zone)
+            if zone.hvac_mode == "off":
+                self.settle(zone.zone_id)  # the guard takes over any mode we owed this zone
+            else:
+                self.suppressed.pop(zone.zone_id, None)
             compatible = ("cool", "heat_cool", "auto") if g.direction == "cool" else ("heat", "heat_cool", "auto")
             dec = zones.get(zone.zone_id) or self._blank(zone)
             zones[zone.zone_id] = dec
@@ -669,6 +971,11 @@ class Engine:
             for zone_id in list(self.suppressed):
                 if zone_id not in inp.configured_zone_ids:
                     self.suppressed.pop(zone_id)
+
+        # A zone outside any unit group can't be balanced; let go of any record.
+        for zone in inp.zones:
+            if not zone.unit and zone.zone_id in self.suppressed:
+                release(zone.zone_id, "not part of a shared unit")
 
         allowed = p.balance_enabled and period in OCCUPIED
         groups: dict[str, list[Zone]] = {}

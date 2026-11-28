@@ -103,6 +103,7 @@
           "schedule": "Weekly schedule",
           "comfort": "Comfort targets",
           "weather": "Weather response",
+          "changeover": "Heat/cool changeover",
           "balancing": "Zone balancing"
         }
       },
@@ -216,6 +217,25 @@
           "safety_max": "Hard ceiling for any setpoint sent, including setbacks.",
           "notify_service": "Optional notify service for guard and failsafe alerts, e.g. mobile_app_my_phone. Alerts always appear in HA notifications too."
         }
+      },
+      "changeover": {
+        "title": "Heat/cool changeover",
+        "description": "For thermostats without a heat/cool (auto) mode. Remote Comfort switches between heating and cooling itself. Zones that share an HVAC unit always switch together.",
+        "data": {
+          "changeover_enabled": "Switch between heat and cool automatically",
+          "changeover_delta": "Switch when this far past the other target",
+          "changeover_min_minutes": "Stay in a mode at least",
+          "changeover_pause_minutes": "Off between modes for",
+          "heat_lockout": "Never switch to heat when it's this warm outside",
+          "cool_lockout": "Never switch to cool when it's this cold outside"
+        },
+        "data_description": {
+          "changeover_delta": "While cooling, it switches to heat once the rooms in use are this far below the heat target (and the reverse). Larger values mean fewer switches.",
+          "changeover_min_minutes": "Prevents flip-flopping on shoulder-season days.",
+          "changeover_pause_minutes": "Rest between cooling and heating, easier on compressors and reversing valves. 0 switches directly.",
+          "heat_lockout": "Needs a weather entity. On a mild day, a cool morning will warm up by itself.",
+          "cool_lockout": "Needs a weather entity. On a cold day, a warm afternoon will cool off by itself."
+        }
       }
     },
     "error": {
@@ -224,7 +244,8 @@
       "guard_range": "The coldest limit must be below the hottest limit.",
       "failsafe_range": "The failsafe heat setpoint must be below the failsafe cool setpoint.",
       "failsafe_outside_guard": "Failsafe setpoints must sit inside the house guard limits.",
-      "invalid_service": "Enter a notify service name like mobile_app_my_phone."
+      "invalid_service": "Enter a notify service name like mobile_app_my_phone.",
+      "lockout_range": "The cooling lockout must be colder than the heating lockout."
     }
   },
   "config_subentries": {
@@ -242,11 +263,13 @@
             "climate_entity": "Thermostat",
             "unit": "HVAC unit",
             "floor": "Floor",
-            "compensate": "Compensate using room sensors"
+            "compensate": "Compensate using room sensors",
+            "changeover": "Switch between heat and cool automatically"
           },
           "data_description": {
             "unit": "Give zones served by the same furnace/air handler the same unit name (e.g. \"Main unit\").",
-            "compensate": "Bias this thermostat's setpoint so the rooms in use reach the target, not just the thermostat's own location."
+            "compensate": "Bias this thermostat's setpoint so the rooms in use reach the target, not just the thermostat's own location.",
+            "changeover": "Only for thermostats without a heat/cool mode. Turn off to always leave the mode to you."
           }
         },
         "reconfigure": {
@@ -256,7 +279,11 @@
             "climate_entity": "Thermostat",
             "unit": "HVAC unit",
             "floor": "Floor",
-            "compensate": "Compensate using room sensors"
+            "compensate": "Compensate using room sensors",
+            "changeover": "Switch between heat and cool automatically"
+          },
+          "data_description": {
+            "changeover": "Only for thermostats without a heat/cool mode. Turn off to always leave the mode to you."
           }
         }
       },

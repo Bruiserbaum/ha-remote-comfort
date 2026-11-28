@@ -374,3 +374,145 @@ def test_guard_targets_never_outside_guard_limits():
     zones = [Zone("z", "Main", None, "cool", 86, compensate=False)]
     d = run(Engine(), at(0, 12), zones, [], prefs=Prefs(comfort_cool=88))
     assert d.zones["z"].temperature == 83  # guard_max 85 - margin 2
+
+
+# --------------------------------------------------------------- changeover
+def heat_pump(temp: float, mode: str = "cool", zone_id: str = "hp", unit: str | None = None,
+              modes: list[str] | None = None) -> Zone:
+    return Zone(zone_id, zone_id.title(), unit, mode, temp, compensate=False,
+                hvac_modes=modes if modes is not None else ["off", "cool", "heat"])
+
+
+def test_changeover_cool_to_heat_with_min_time_and_pause():
+    e = Engine()
+    zones = [heat_pump(64)]
+    # First sighting: remember "cool since now", don't switch yet.
+    d = run(e, at(0, 9), zones, [])
+    assert d.zones["hp"].hvac_mode is None
+    assert "can switch in 60 min" in d.changeover["Hp"]
+    d = run(e, at(0, 9, 59), zones, [])
+    assert d.zones["hp"].hvac_mode is None
+    # After the minimum time: off first...
+    d = run(e, at(0, 10), zones, [])
+    assert d.zones["hp"].hvac_mode == "off" and d.zones["hp"].temperature is None
+    assert e.owed_modes() == {"hp": "heat"}
+    zones[0].hvac_mode = "off"
+    d = run(e, at(0, 10, 3), zones, [])
+    assert d.zones["hp"].hvac_mode is None  # still pausing; nothing new to send
+    assert "pausing" in d.changeover["Hp"]
+    # ...then heat, with the heat setpoint.
+    d = run(e, at(0, 10, 5), zones, [])
+    assert d.zones["hp"].hvac_mode == "heat"
+    assert d.zones["hp"].temperature == Prefs().comfort_heat
+    zones[0].hvac_mode = "heat"
+    run(e, at(0, 10, 7), zones, [])
+    assert e.owed_modes() == {}
+
+
+def test_changeover_without_pause_switches_directly():
+    e = Engine()
+    p = Prefs(changeover_pause_minutes=0, changeover_min_minutes=0)
+    d = run(e, at(0, 10), [heat_pump(80, "heat")], [], prefs=p)
+    assert d.zones["hp"].hvac_mode == "cool"
+    assert d.zones["hp"].temperature == Prefs().comfort_cool
+
+
+def test_changeover_small_drift_and_lockouts():
+    p = Prefs(changeover_min_minutes=0)
+    # Only 1 degree below the heat target: not enough.
+    assert run(Engine(), at(0, 10), [heat_pump(68)], [], prefs=p).zones["hp"].hvac_mode is None
+    # Cold inside but warm outside: heat locked out.
+    d = run(Engine(), at(0, 10), [heat_pump(64)], [], prefs=p, weather=Weather(current=72))
+    assert d.zones["hp"].hvac_mode is None and "locked out" in d.changeover["Hp"]
+    d = run(Engine(), at(0, 10), [heat_pump(80, "heat")], [], prefs=p, weather=Weather(current=50))
+    assert d.zones["hp"].hvac_mode is None
+
+
+def test_changeover_shared_unit_switches_together_and_conflicts_wait():
+    p = Prefs(changeover_min_minutes=0, changeover_pause_minutes=0)
+    zones = [heat_pump(64, zone_id="up", unit="Main unit"), heat_pump(68, zone_id="down", unit="Main unit")]
+    d = run(Engine(), at(0, 10), zones, [], prefs=p)
+    assert d.zones["up"].hvac_mode == "heat" and d.zones["down"].hvac_mode == "heat"
+    # One zone needs heat, the other needs cooling: no switch.
+    zones = [heat_pump(64, zone_id="up", unit="Main unit"), heat_pump(77, zone_id="down", unit="Main unit")]
+    d = run(Engine(), at(0, 10), zones, [], prefs=p)
+    assert d.zones["up"].hvac_mode is None and d.zones["down"].hvac_mode is None
+
+
+def test_changeover_respects_manual_mode_and_holds():
+    p = Prefs(changeover_min_minutes=0, changeover_pause_minutes=0)
+    e = Engine()
+    zones = [heat_pump(72, "cool")]
+    run(e, at(0, 10), zones, [], prefs=p)
+    # Someone sets cool by hand... no: they switch it to heat on a warm afternoon.
+    zones[0].hvac_mode = "heat"
+    zones[0].thermostat_temp = 78
+    d = run(e, at(0, 10, 2), zones, [], prefs=p)
+    assert d.zones["hp"].hvac_mode is None and "by hand" in d.changeover["Hp"]
+    # Next period (17:00 -> home) automatic changeover resumes.
+    d = run(e, at(0, 17, 30), zones, [], prefs=p)
+    assert d.zones["hp"].hvac_mode == "cool"
+    # A zone with a manual setpoint hold is never switched.
+    d = run(Engine(), at(0, 10), [heat_pump(64)], [], prefs=p, held_zone_ids={"hp"})
+    assert d.zones["hp"].hvac_mode is None
+
+
+def test_changeover_skips_unsupported_and_dual_and_disabled():
+    p = Prefs(changeover_min_minutes=0, changeover_pause_minutes=0)
+    d = run(Engine(), at(0, 10), [heat_pump(64, modes=["off", "cool"])], [], prefs=p)
+    assert d.zones["hp"].hvac_mode is None and "can't" in d.changeover["Hp"]
+    d = run(Engine(), at(0, 10), [heat_pump(64, mode="heat_cool")], [], prefs=p)
+    assert d.zones["hp"].hvac_mode is None
+    z = heat_pump(64)
+    z.changeover = False
+    assert run(Engine(), at(0, 10), [z], [], prefs=p).zones["hp"].hvac_mode is None
+    assert run(Engine(), at(0, 10), [heat_pump(64)], [], prefs=Prefs(changeover_enabled=False)).zones["hp"].hvac_mode is None
+
+
+def test_pause_during_changeover_finishes_the_switch():
+    e = Engine()
+    p = Prefs(changeover_min_minutes=0)
+    zones = [heat_pump(64)]
+    run(e, at(0, 10), zones, [], prefs=p)
+    zones[0].hvac_mode = "off"
+    d = run(e, at(0, 10, 1), zones, [], prefs=p, mode=Mode.PAUSED)
+    assert d.zones["hp"].hvac_mode == "heat"
+
+
+def test_unavailable_during_changeover_and_ignored_command_are_retried():
+    e = Engine()
+    p = Prefs(changeover_min_minutes=0)
+    zones = [heat_pump(64)]
+    run(e, at(0, 10), zones, [], prefs=p)
+    # Thermostat drops off during the pause and misses the switch to heat.
+    run(e, at(0, 10, 6), [], [], prefs=p, configured_zone_ids={"hp"})
+    assert e.owed_modes() == {"hp": "heat"}
+    # Back, still off: told again. It ignores us; told again after 5 minutes.
+    zones[0].hvac_mode = "off"
+    assert run(e, at(0, 10, 8), zones, [], prefs=p).zones["hp"].hvac_mode == "heat"
+    assert run(e, at(0, 10, 10), zones, [], prefs=p).zones["hp"].hvac_mode is None
+    assert run(e, at(0, 10, 14), zones, [], prefs=p).zones["hp"].hvac_mode == "heat"
+    zones[0].hvac_mode = "heat"
+    run(e, at(0, 10, 16), zones, [], prefs=p)
+    assert e.owed_modes() == {}
+
+
+def test_guard_takes_over_a_zone_in_changeover_pause():
+    e = Engine()
+    p = Prefs(changeover_min_minutes=0, changeover_pause_minutes=30)
+    zones = [heat_pump(60)]
+    run(e, at(0, 10), zones, [], prefs=p)
+    zones[0].hvac_mode = "off"
+    zones[0].thermostat_temp = 54
+    d = run(e, at(0, 10, 2), zones, [], prefs=p)
+    assert d.zones["hp"].guard and d.zones["hp"].hvac_mode == "heat"
+    assert "hp" not in e.owed_modes()
+
+
+def test_changeover_state_survives_restart():
+    e = Engine()
+    run(e, at(0, 10), [heat_pump(64)], [], prefs=Prefs(changeover_min_minutes=0))
+    e2 = Engine()
+    e2.import_state(e.export_state())
+    assert e2.owed_modes() == {"hp": "heat"}
+    assert e2.modes["zone:hp"].pending == "heat"

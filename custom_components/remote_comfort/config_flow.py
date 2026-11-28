@@ -150,6 +150,25 @@ def _weather_schema(unit: str) -> vol.Schema:
     )
 
 
+def _changeover_schema(unit: str) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required("changeover_enabled"): _BOOL,
+            vol.Required("changeover_delta"): _delta(unit, 10),
+            vol.Required("changeover_min_minutes"): _minutes(720),
+            vol.Required("changeover_pause_minutes"): _minutes(60),
+            vol.Required("heat_lockout"): _temp(unit),
+            vol.Required("cool_lockout"): _temp(unit),
+        }
+    )
+
+
+def _validate_changeover(data: dict[str, Any]) -> dict[str, str]:
+    if float(data["cool_lockout"]) >= float(data["heat_lockout"]):
+        return {"base": "lockout_range"}
+    return {}
+
+
 def _balancing_schema(unit: str) -> vol.Schema:
     return vol.Schema(
         {
@@ -299,7 +318,7 @@ class RemoteComfortOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(
             step_id="init",
-            menu_options=["safety", "general", "schedule", "comfort", "weather", "balancing"],
+            menu_options=["safety", "general", "schedule", "comfort", "weather", "changeover", "balancing"],
         )
 
     async def async_step_general(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -333,6 +352,14 @@ class RemoteComfortOptionsFlow(OptionsFlow):
             return self._save(user_input)
         return self._form("weather", _weather_schema(self._unit))
 
+    async def async_step_changeover(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            errors = _validate_changeover(user_input)
+            if not errors:
+                return self._save(user_input)
+            return self._form("changeover", _changeover_schema(self._unit), errors, user_input)
+        return self._form("changeover", _changeover_schema(self._unit))
+
     async def async_step_balancing(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
             return self._save(user_input)
@@ -363,6 +390,7 @@ class ZoneSubentryFlow(ConfigSubentryFlow):
                 ),
                 vol.Optional(CONF_FLOOR): sel.FloorSelector(),
                 vol.Required(CONF_COMPENSATE, default=True): _BOOL,
+                vol.Required("changeover", default=True): _BOOL,
             }
         )
 

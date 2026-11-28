@@ -22,6 +22,7 @@ Part of [BaumHome](https://github.com/Bruiserbaum/BaumHome), a collection of my 
   A zone with no rooms in use is relaxed. For example, downstairs overnight.
 - **Room compensation.** If a zone's thermostat hangs in a hallway that runs cooler than the office, its setpoint is biased so the **office** reaches the target. The bias is limited.
 - **Zone balancing on a shared unit.** When zones share one HVAC unit (zoned dampers) and one zone is far worse than another, the comfortable zone is closed for a while. All the air then goes where it's needed. The classic case is a hot summer afternoon with upstairs at 79 and downstairs at 73: downstairs closes and upstairs gets the full cooling capacity. Minimum and maximum closed times, a safety limit, and a cooldown prevent short-cycling.
+- **Heat pumps and ACs without an auto mode.** It switches between heating and cooling itself, with a minimum time per mode, a pause in "off" between modes, and outdoor lockouts. Zones on one unit switch together. See [Heat/cool changeover](#heatcool-changeover).
 - **Safety net.** A *house guard* keeps every room between the coldest and hottest you'd ever accept, overriding everything else. A *failsafe* puts every thermostat at safe setpoints if Remote Comfort itself stops working. See [Safety](#safety).
 - **Respects people.** Presence entities keep comfort targets if anyone is home during a scheduled away period. A thermostat changed by hand is left alone until the next period. A master switch turns off all control.
 
@@ -75,15 +76,54 @@ Every 2 minutes:
 
 1. **Period.** The schedule, adjusted by lead times, sets the period. Presence and the mode select can override it.
 2. **House targets.** These come from the period, then weather adjustments: pre-cooling, and limits on away drift.
-3. **Zone targets.** The rooms in use set each zone's comfort temperature. Zones with no rooms in use are relaxed, and room compensation biases the setpoint.
-4. **Balancing.** Within each HVAC unit, while occupied and with every zone in the same cool or heat mode:
+3. **Changeover.** Thermostats that can't heat and cool at once are switched between heat and cool when needed (see below).
+4. **Zone targets.** The rooms in use set each zone's comfort temperature. Zones with no rooms in use are relaxed, and room compensation biases the setpoint.
+5. **Balancing.** Within each HVAC unit, while occupied and with every zone in the same cool or heat mode:
    - **Close** a zone when the worst zone is at least `trigger` over target, at least `spread` worse than the zone being closed, and that zone is at target (occupied) or within the safety margin (idle).
    - **Re-open** it when it drifts past `safety`, after `max` minutes, or once the other zones catch up (after at least `min` minutes). Then wait `cooldown` minutes before closing it again.
-5. **Apply.** Setpoints are sent only when they differ by more than 0.6°. Thermostats in heat/cool mode get both setpoints, kept at least `min_gap` apart.
+6. **Guard.** The house guard checks the limits last and overrides anything above.
+7. **Apply.** Setpoints are sent only when they differ by more than 0.6°. Thermostats in heat/cool mode get both setpoints, kept at least `min_gap` apart.
 
 "Close a zone" means raising its cooling setpoint (or lowering its heating setpoint) by the setback amount. You can choose to turn the zone **off** instead, and it is turned back on afterwards. Setback is gentler on zoning panels.
 
 The decision logic lives in [`engine.py`](custom_components/remote_comfort/engine.py), which has no Home Assistant imports, so every rule is unit tested.
+
+## Heat/cool changeover
+
+Many heat pumps, mini-splits and ACs can only be told *heat* or *cool*; they have no automatic heat/cool mode. Remote Comfort picks the mode for them. Settings are under **Configure → Heat/cool changeover**:
+
+| Setting | Default | What it does |
+|---|---|---|
+| Switch when this far past the other target | 2 °F (1 °C) | While cooling, it switches to heat once the rooms in use fall this far **below the heat target**, and the reverse. |
+| Stay in a mode at least | 60 min | No flip-flopping on spring and fall days. |
+| Off between modes for | 5 min | Rests the compressor and reversing valve. The new mode's setpoint is sent with the switch. |
+| Never heat when it's this warm outside | 70 °F (21 °C) | A cool morning on a mild day warms up by itself. Needs a weather entity. |
+| Never cool when it's this cold outside | 55 °F (13 °C) | The reverse. |
+
+Example, a cool October morning: the house is cooling, with comfort targets of 74 / 69 °F.
+
+1. The office drops to 66 °F, at least 2 below the heat target, and it's 48 °F outside.
+2. The unit has been in cool for over an hour, so the heat pump goes **off for 5 minutes**.
+3. It then switches to **heat at 69 °F**.
+
+It won't switch back to cool until the rooms reach 76 °F and at least an hour has passed.
+
+- **Shared units switch together.** Zones with the same *HVAC unit* name are treated as one unit, since a single heat pump can't heat one zone while cooling another. If one zone needs heat and another needs cooling at the same time, nothing changes.
+- **People win.**
+  - If someone changes the mode by hand, automatic changeover leaves that unit alone until the next period (for example, until bedtime).
+  - A zone with a manual setpoint hold is never switched.
+  - A thermostat that's off stays off.
+  - Each zone has a *Switch between heat and cool automatically* setting; turn it off to always choose the mode yourself.
+- **What it leaves alone.**
+  - Thermostats that have their own heat/cool mode are left to manage it.
+  - A thermostat that doesn't list heat (or cool) as a supported mode is never switched to it.
+- **Never stranded in "off".**
+  - A zone in the pause is tracked until its thermostat confirms the new mode, and the command is repeated if it's ignored.
+  - That tracking survives restarts.
+  - If HA shuts down, Remote Comfort is paused, or the failsafe fires mid-pause, the zone goes straight to its new mode.
+- **The house guard still comes first.** It can switch to heat or cool immediately, ignoring the minimum time and lockouts.
+
+The **Status** sensor's `changeover` attribute shows each unit's state, for example `cool (needs heat; can switch in 25 min)` or `cool (heat locked out: 72° outside)`.
 
 ## Safety
 
@@ -141,6 +181,7 @@ Remote Comfort is designed to keep running when parts of the house misbehave, an
 | A setting is invalid, or a room points at a deleted zone | The default is used for that setting and the room is ignored. Both are reported, and setup doesn't fail. |
 | A setpoint would be extreme | Everything sent is clamped to the safety limits (default 50–90 °F) and the thermostat's own min/max, including balancing setbacks. |
 | Anything unexpected | The cycle fails without touching the thermostats, the Problem sensor turns on, and the next cycle (2 minutes later) tries again. After 10 minutes of failures the **failsafe** takes over. |
+| A thermostat ignores a heat/cool switch, or is offline during the pause | The zone is tracked until it shows the new mode, and the command is repeated every 5 minutes. It is never left off. |
 | A room gets dangerously hot or cold for any reason | The **house guard** forces heating or cooling in that zone and notifies you. |
 
 Right after HA starts, entity problems are not reported for the first 5 minutes, because integrations are still loading. An entity that stays missing or broken for **30 minutes** raises a **Repair** in *Settings → System → Repairs*. The Repair clears itself once the entity recovers.
