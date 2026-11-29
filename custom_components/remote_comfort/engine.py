@@ -297,6 +297,9 @@ class Engine:
         self.cooldown_until: dict[str, datetime] = {}
         self.guarded: dict[str, _Guard] = {}
         self.modes: dict[str, _ModeState] = {}
+        # Each thermostat's mode at the last evaluation (to spot changes made by hand).
+        self.last_modes: dict[str, str] = {}
+        self._prev_modes: dict[str, str] = {}
 
     def export_state(self) -> dict[str, dict[str, dict[str, str | None]]]:
         """Engine state in a JSON-friendly form (for persistence across restarts)."""
@@ -698,6 +701,8 @@ class Engine:
         now = inp.now
         grace = timedelta(minutes=5)
         overrides: dict[str, str] = {}
+        self._prev_modes = self.last_modes
+        self.last_modes = {z.zone_id: z.hvac_mode for z in inp.zones}
         groups: dict[str, list[Zone]] = {}
         for zone in inp.zones:
             key = f"unit:{zone.unit}" if zone.unit else f"zone:{zone.zone_id}"
@@ -726,6 +731,16 @@ class Engine:
                     if z.hvac_mode not in ("off", st.pending)
                     and (st.commanded_at is None or now - st.commanded_at > grace)
                 ]
+                if interfered and all(z.hvac_mode == st.direction for z in interfered):
+                    # Still in the old mode: the thermostat ignored "off" (some
+                    # can't be switched off remotely). Skip the pause.
+                    for z in ours:
+                        overrides[z.zone_id] = st.pending
+                    reasons.append(f"{label}: thermostat didn't turn off; switching straight to {st.pending}")
+                    st.direction, st.pending, st.resume_at = st.pending, None, None
+                    st.since = st.commanded_at = now
+                    status[label] = f"{st.direction} (just switched, no pause)"
+                    continue
                 if interfered:
                     st.direction = interfered[0].hvac_mode if interfered[0].hvac_mode in ("cool", "heat") else st.direction
                     # Zones still off from our pause go back to the mode they had.
@@ -841,7 +856,7 @@ class Engine:
 
             for z in on_zones:
                 self.suppressed.pop(z.zone_id, None)  # balancing restarts in the new mode
-            if p.changeover_pause_minutes > 0:
+            if p.changeover_pause_minutes > 0 and all(_can_turn_off(z) for z in on_zones):
                 st.pending = want
                 st.resume_at = now + timedelta(minutes=p.changeover_pause_minutes)
                 st.zone_ids = [z.zone_id for z in on_zones]
@@ -887,6 +902,31 @@ class Engine:
         if any(z.zone_id in inp.held_zone_ids for z in members):
             status[label] = f"{prefix}; manual hold, leaving alone"
             return
+        st = self.modes.get(key)
+        if st is not None and st.commanded_at is not None and now - st.commanded_at < timedelta(minutes=5):
+            status[label] = f"{prefix}; waiting for the thermostats to catch up"
+            return
+        unit_mode = st.direction if st is not None else None
+        by_hand = [
+            z for z in members
+            if modes[z.zone_id] in ("cool", "heat")
+            and modes[z.zone_id] != unit_mode
+            and self._prev_modes.get(z.zone_id) not in (None, z.hvac_mode)
+        ]
+        if by_hand:
+            # Someone just switched a zone to the other mode: people win,
+            # until the next period (bedtime, morning...).
+            if st is None:
+                others = [modes[z.zone_id] for z in members if z not in by_hand and modes[z.zone_id] in ("cool", "heat")]
+                st = self.modes[key] = _ModeState(others[0] if others else modes[by_hand[0].zone_id], now)
+            st.manual_period = period.value
+            reasons.append(f"{label}: {', '.join(z.name for z in by_hand)} switched to "
+                           f"{modes[by_hand[0].zone_id]} by hand; leaving it until the next period")
+        if st is not None and st.manual_period == period.value:
+            status[label] = f"{prefix}; changed by hand, leaving it until the next period"
+            return
+        if st is not None and st.manual_period is not None:
+            st.manual_period = _ACKNOWLEDGED  # a new period: line the zones up when needed
 
         heat_need = cool_need = 0.0
         for z in members:
@@ -920,7 +960,7 @@ class Engine:
             self.suppressed.pop(z.zone_id, None)
         names = ", ".join(z.name for z in odd)
         reasons.append(f"{label}: {names} set to {other} while the unit needs {want}; switching")
-        if p.changeover_pause_minutes > 0:
+        if p.changeover_pause_minutes > 0 and all(_can_turn_off(z) for z in odd):
             st.pending = want
             st.resume_at = now + timedelta(minutes=p.changeover_pause_minutes)
             st.zone_ids = [z.zone_id for z in odd]
@@ -1160,3 +1200,11 @@ class Engine:
             else:
                 dec.temperature = self._fit(zone, (dec.target or 0) - p.balance_setback, p)
             dec.reason = f"Closed{to} (setback)"
+
+
+_ACKNOWLEDGED = "acknowledged"  # manual_period: a hand change whose period has ended
+
+
+def _can_turn_off(zone: Zone) -> bool:
+    """Whether the changeover pause can switch this thermostat off."""
+    return zone.hvac_modes is None or "off" in zone.hvac_modes

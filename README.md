@@ -160,8 +160,10 @@ It won't switch back to cool until the rooms reach 76 °F and at least an hour h
 - **Separate systems? Give them separate unit names.** If each floor has its own furnace or AC, set a different *HVAC unit* on each zone (zone ⚙️ → Reconfigure). They then heat and cool independently.
 - **People win.**
   - If someone changes the mode by hand, automatic changeover leaves that unit alone until the next period (for example, until bedtime).
+  - That includes switching just one zone to the other mode (say, the bedroom to cool while the unit heats): it's left that way until the next period, then lined up again.
   - A zone with a manual setpoint hold is never switched.
   - A thermostat that's off stays off.
+  - Thermostats that can't be switched off remotely (or ignore it) skip the pause and switch straight to the new mode.
   - Each zone has a *Switch between heat and cool automatically* setting; turn it off to always choose the mode yourself.
 - **What it leaves alone.**
   - Thermostats that have their own heat/cool mode are left to manage it.
@@ -243,6 +245,8 @@ Right after HA starts, entity problems are not reported for the first 5 minutes,
 uv venv && uv pip install pytest-homeassistant-custom-component
 .venv/bin/python -m pytest
 ```
+
+`tests/test_scenarios.py` runs multi-day scenarios on a simulated house (`tests/sim.py`): winter, summer, shoulder seasons, cloud lag, failing calls, outages, restarts, thermostats without an off mode, and people changing things. It checks that nothing gets stuck off, flip-flops, spams the thermostat, or leaves a shared unit fighting itself.
 
 ## License
 
