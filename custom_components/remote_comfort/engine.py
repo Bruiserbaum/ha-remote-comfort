@@ -775,8 +775,11 @@ class Engine:
                 status[label] = "thermostat handles heat/cool itself"
                 continue
             running = {m for m in modes.values() if m in ("cool", "heat")}
-            if len(running) != 1:
-                status[label] = "off" if not running else "mixed modes; leaving alone"
+            if not running:
+                status[label] = "off"
+                continue
+            if len(running) > 1:
+                self._resolve_mixed(inp, period, key, label, members, modes, cool, heat, overrides, reasons, status)
                 continue
             current = next(iter(running))
             on_zones = [z for z in members if modes[z.zone_id] == current]
@@ -854,6 +857,84 @@ class Engine:
                 status[label] = f"{want} (just switched)"
                 reasons.append(f"{label}: switched from {current} to {want}")
         return overrides
+
+    def _resolve_mixed(
+        self,
+        inp: Inputs,
+        period: Period,
+        key: str,
+        label: str,
+        members: list[Zone],
+        modes: dict[str, str],
+        cool: float,
+        heat: float,
+        overrides: dict[str, str],
+        reasons: list[str],
+        status: dict[str, str],
+    ) -> None:
+        """Zones on one unit disagree (one heating, one cooling).
+
+        A shared unit can only do one at a time, so pick the mode the house
+        needs most and bring the odd zones in line (through the usual pause).
+        """
+        p = inp.prefs
+        now = inp.now
+        desc = ", ".join(f"{z.name} {modes[z.zone_id]}" for z in members if modes[z.zone_id] in ("cool", "heat"))
+        prefix = f"mixed modes ({desc})"
+        if not p.changeover_enabled or not all(z.changeover for z in members):
+            status[label] = f"{prefix}; automatic heat/cool is off, so leaving alone"
+            return
+        if any(z.zone_id in inp.held_zone_ids for z in members):
+            status[label] = f"{prefix}; manual hold, leaving alone"
+            return
+
+        heat_need = cool_need = 0.0
+        for z in members:
+            comfort, _, _, _, _, z_cool, z_heat = self._zone_comfort(inp, period, z, cool, heat)
+            if comfort is None:
+                continue
+            heat_need = max(heat_need, z_heat - comfort)
+            cool_need = max(cool_need, comfort - z_cool)
+        want = None
+        if heat_need >= p.changeover_delta and heat_need > cool_need:
+            want = "heat"
+        elif cool_need >= p.changeover_delta and cool_need > heat_need:
+            want = "cool"
+        outdoor = inp.weather.current
+        if want == "heat" and outdoor is not None and outdoor >= p.heat_lockout:
+            want = None
+        if want == "cool" and outdoor is not None and outdoor <= p.cool_lockout:
+            want = None
+        if want is None:
+            status[label] = f"{prefix}; nothing needs heat or cooling right now"
+            return
+        odd = [z for z in members if modes[z.zone_id] in ("cool", "heat") and modes[z.zone_id] != want]
+        if any(z.hvac_modes is not None and want not in z.hvac_modes for z in odd):
+            status[label] = f"{prefix}; needs {want}, but a thermostat can't"
+            return
+
+        other = "cool" if want == "heat" else "heat"
+        st = self.modes.get(key) or _ModeState(other, now)
+        self.modes[key] = st
+        for z in odd:
+            self.suppressed.pop(z.zone_id, None)
+        names = ", ".join(z.name for z in odd)
+        reasons.append(f"{label}: {names} set to {other} while the unit needs {want}; switching")
+        if p.changeover_pause_minutes > 0:
+            st.pending = want
+            st.resume_at = now + timedelta(minutes=p.changeover_pause_minutes)
+            st.zone_ids = [z.zone_id for z in odd]
+            st.commanded_at = now
+            st.manual_period = None
+            for z in odd:
+                overrides[z.zone_id] = "off"
+            status[label] = f"{prefix}; switching {names} to {want} after a {p.changeover_pause_minutes} min pause"
+        else:
+            st.direction, st.since, st.commanded_at, st.manual_period = want, now, now, None
+            st.zone_ids = [z.zone_id for z in odd]
+            for z in odd:
+                overrides[z.zone_id] = want
+            status[label] = f"{prefix}; switched {names} to {want}"
 
     @staticmethod
     def _fit(zone: Zone, value: float, p: Prefs) -> float:

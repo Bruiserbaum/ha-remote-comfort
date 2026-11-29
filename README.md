@@ -156,6 +156,8 @@ Example, a cool October morning: the house is cooling, with comfort targets of 7
 It won't switch back to cool until the rooms reach 76 °F and at least an hour has passed.
 
 - **Shared units switch together.** Zones with the same *HVAC unit* name are treated as one unit, since a single heat pump can't heat one zone while cooling another. If one zone needs heat and another needs cooling at the same time, nothing changes.
+- **Zones on one unit set to different modes get lined up.** If one zone on a shared unit is in *cool* and another in *heat*, the unit can't do both, so Remote Comfort picks whichever the house needs more (for example heat, when upstairs is 63 °F and the heat target is 65 °F). The odd zone then goes off for the pause and switches over. The setup check flags this with ⚠️.
+- **Separate systems? Give them separate unit names.** If each floor has its own furnace or AC, set a different *HVAC unit* on each zone (zone ⚙️ → Reconfigure). They then heat and cool independently.
 - **People win.**
   - If someone changes the mode by hand, automatic changeover leaves that unit alone until the next period (for example, until bedtime).
   - A zone with a manual setpoint hold is never switched.

@@ -531,3 +531,34 @@ def test_sleeping_floor_without_rooms_gets_priority_at_night():
     # During the day the living floor is the priority and upstairs is relaxed.
     d = run(Engine(), at(0, 18), [up, down], [])
     assert d.zones["down"].in_use and d.zones["up"].temperature == p.comfort_cool + p.idle_zone_offset
+
+
+def test_changeover_mixed_modes_on_shared_unit_are_aligned():
+    # The real case: upstairs left in cool at 63, downstairs heating at 62, one unit.
+    e = Engine()
+    zones = [heat_pump(63, "cool", zone_id="up", unit="Main unit"),
+             heat_pump(62, "heat", zone_id="down", unit="Main unit")]
+    d = run(e, at(0, 10), zones, [])
+    assert d.zones["up"].hvac_mode == "off"          # pause first...
+    assert d.zones["down"].hvac_mode is None         # ...the heating zone is untouched
+    assert "mixed modes" in d.changeover["Main unit"] and "switching Up to heat" in d.changeover["Main unit"]
+    assert e.owed_modes() == {"up": "heat"}
+    zones[0].hvac_mode = "off"
+    d = run(e, at(0, 10, 5), zones, [])
+    assert d.zones["up"].hvac_mode == "heat"
+    assert d.zones["up"].temperature == Prefs().comfort_heat
+    zones[0].hvac_mode = "heat"
+    d = run(e, at(0, 10, 7), zones, [])
+    assert e.owed_modes() == {} and d.changeover["Main unit"] == "heat"
+
+
+def test_changeover_mixed_modes_left_alone_when_nothing_needed_or_disabled():
+    zones = [heat_pump(70, "cool", zone_id="up", unit="Main unit"),
+             heat_pump(70, "heat", zone_id="down", unit="Main unit")]
+    d = run(Engine(), at(0, 10), zones, [])
+    assert d.zones["up"].hvac_mode is None and "nothing needs" in d.changeover["Main unit"]
+    zones[0].thermostat_temp = 63
+    d = run(Engine(), at(0, 10), zones, [], prefs=Prefs(changeover_enabled=False))
+    assert d.zones["up"].hvac_mode is None and "leaving alone" in d.changeover["Main unit"]
+    d = run(Engine(), at(0, 10), zones, [], weather=Weather(current=75))
+    assert d.zones["up"].hvac_mode is None

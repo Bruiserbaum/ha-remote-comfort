@@ -740,7 +740,22 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
             for name in d.guarded:
                 add(warn, f"House guard is active for {name}")
             for unit, status in d.changeover.items():
-                lines.append(f"• {unit}: {status}")
+                if status.startswith("mixed modes"):
+                    zones_on_unit = [
+                        s.title for s in self.config_entry.subentries.values()
+                        if s.subentry_type == SUBENTRY_ZONE and s.data.get(CONF_UNIT) == unit
+                    ]
+                    add(warn, f"{unit}: {status}")
+                    if len(zones_on_unit) > 1:
+                        lines.append(
+                            f"↳ {', '.join(zones_on_unit)} are set up as one HVAC unit, so they must all heat or all cool. "
+                            "If they're separate systems (e.g. one furnace/AC per floor), give each zone its own unit name: "
+                            "zone ⚙️ → Reconfigure → Unit."
+                        )
+                elif "can't" in status or "locked out" in status:
+                    add(warn, f"{unit}: {status}")
+                else:
+                    lines.append(f"• {unit}: {status}")
 
         level = ("ok", "warning", "problem")[worst]
         return level, lines
