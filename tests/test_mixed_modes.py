@@ -32,7 +32,7 @@ async def test_cold_zone_left_in_cool_switches_to_heat(hass: HomeAssistant, free
     assert not [x for x in set_mode if x.data["entity_id"] == "climate.down"]
     _climate(hass, "climate.up", 63, 68, "off")
     status = hass.states.get("sensor.remote_comfort_home_status")
-    assert "pausing before heat" in status.attributes["changeover"]["Main unit"]
+    assert "switching Upstairs to heat after a 5 min pause" in status.attributes["changeover"]["Main unit"]
 
     for _ in range(4):  # 2-minute updates
         freezer.tick(timedelta(minutes=2))
