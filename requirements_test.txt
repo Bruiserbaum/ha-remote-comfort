@@ -1,1 +1,3 @@
 pytest-homeassistant-custom-component
+# 10.x breaks the Bluetooth fixture in pytest-homeassistant-custom-component (recover_adapter removed)
+habluetooth<10
