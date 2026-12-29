@@ -24,7 +24,7 @@ Part of [BaumHome](https://github.com/Bruiserbaum/BaumHome), a collection of my 
 - **Zone balancing on a shared unit.** When zones share one HVAC unit (zoned dampers) and one zone is far worse than another, the comfortable zone is closed for a while. All the air then goes where it's needed. The classic case is a hot summer afternoon with upstairs at 79 and downstairs at 73: downstairs closes and upstairs gets the full cooling capacity. Minimum and maximum closed times, a safety limit, and a cooldown prevent short-cycling.
 - **Heat pumps and ACs without an auto mode.** It switches between heating and cooling itself, with a minimum time per mode, a pause in "off" between modes, and outdoor lockouts. Zones on one unit switch together. See [Heat/cool changeover](#heatcool-changeover).
 - **Safety net.** A *house guard* keeps every room between the coldest and hottest you'd ever accept, overriding everything else. A *failsafe* puts every thermostat at safe setpoints if Remote Comfort itself stops working. See [Safety](#safety).
-- **Respects people.** Presence entities keep comfort targets if anyone is home during a scheduled away period. A thermostat changed by hand is left alone until the next period. A master switch turns off all control.
+- **Respects people.** Presence entities keep comfort targets if anyone is home during a scheduled away period. If you turn on "away when nobody is home", the house only switches to away once nobody has been home for the away delay (30 min by default), so a phone dropping off Wi-Fi does not flip it back and forth. Coming home switches back right away. A thermostat changed by hand is left alone until the next period. A master switch turns off all control.
 
 ## Install
 
@@ -229,6 +229,7 @@ Remote Comfort is designed to keep running when parts of the house misbehave, an
 | Room compensation wobbles between two setpoints | Small nudges are rate-limited to one every 10 minutes. Real target changes go through immediately. |
 | The weather forecast fails | It keeps using the last good forecast for up to 6 hours and retries every 5 minutes. After that it runs without weather adjustments. |
 | Presence entities are all unavailable | Presence is ignored. Unknown is never treated as "nobody home". |
+| Presence flips between home and not home | Away waits for the away delay (Configure → General). Check the Status sensor's `presence` attribute to see which entity is flapping. |
 | A setting is invalid, or a room points at a deleted zone | The default is used for that setting and the room is ignored. Both are reported, and setup doesn't fail. |
 | A setpoint would be extreme | Everything sent is clamped to the safety limits (default 50–90 °F) and the thermostat's own min/max, including balancing setbacks. |
 | Anything unexpected | The cycle fails without touching the thermostats, the Problem sensor turns on, and the next cycle (2 minutes later) tries again. After 10 minutes of failures the **failsafe** takes over. |

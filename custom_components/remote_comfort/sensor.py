@@ -81,6 +81,9 @@ class StatusSensor(RemoteComfortEntity, SensorEntity):
             "changeover": d.changeover,
             "failsafe_active": self.coordinator.failsafe_active,
             "occupied": self.coordinator.occupied,
+            "presence": self.coordinator.presence_states,
+            "nobody_home_since": self.coordinator.empty_since,
+            "away_pending": self.coordinator.away_pending,
             "held_zones": [
                 self.coordinator.config_entry.subentries[z].title
                 for z in self.coordinator.holds

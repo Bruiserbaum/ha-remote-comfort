@@ -155,6 +155,9 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
         self.weather = Weather()
         self.weather_updated: datetime | None = None
         self.occupied: bool | None = None
+        self.presence_states: dict[str, str] = {}
+        self.empty_since: datetime | None = None
+        self.away_pending: bool = False
         self.rooms: dict[str, Room] = {}
         self.sensor_status: dict[str, str] = {}  # entity_id -> "ok" / reason
         self.holds: dict[str, Period] = {}
@@ -402,10 +405,12 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
         return list(rooms.values())
 
     def _read_presence(self, entities: list[str], problems: list[Problem]) -> bool | None:
+        self.presence_states = {}
         known = False
         home = False
         for entity_id in entities:
             state = self.hass.states.get(entity_id)
+            self.presence_states[entity_id] = state.state if state is not None else "missing"
             if state is None or state.state in _BAD_STATES:
                 problems.append(self._entity_problem(entity_id, "presence", state))
                 continue
@@ -416,6 +421,26 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                 home = True
         # Unknown presence (None) means "don't use presence", never "nobody home".
         return home if known else None
+
+    def _debounced_presence(self, occupied: bool | None, now: datetime, delay: int) -> bool | None:
+        """Only report "nobody home" once it has lasted ``delay`` minutes.
+
+        Phones drop off Wi-Fi and motion sensors go quiet while people sit
+        still, so a single "not home" reading must not flip the house to away
+        (and wipe manual holds). Until the delay passes, presence is reported
+        as unknown, which leaves the schedule in charge. Coming home is instant.
+        """
+        if occupied is not False:
+            self.empty_since = None
+            self.away_pending = False
+            return occupied
+        if self.empty_since is None:
+            self.empty_since = now
+        if now - self.empty_since < timedelta(minutes=max(0, delay)):
+            self.away_pending = True
+            return None
+        self.away_pending = False
+        return False
 
     async def _refresh_weather(self, entity_id: str | None, now: datetime, problems: list[Problem]) -> None:
         if not entity_id:
@@ -504,6 +529,7 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
         schedule = self._schedule(opts, problems)
         await self._refresh_weather(opts.get(CONF_WEATHER), now, problems)
         self.occupied = self._read_presence(opts.get(CONF_PRESENCE) or [], problems)
+        occupied = self._debounced_presence(self.occupied, now, prefs.away_delay)
         zones = self._read_zones(problems)
         rooms = self._read_rooms(problems, _float(opts.get("sensor_max_age")) or 0)
 
@@ -522,7 +548,7 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                 zones=zones,
                 rooms=rooms,
                 weather=self.weather,
-                occupied=self.occupied,
+                occupied=occupied,
                 mode=self.mode if self.enabled else Mode.PAUSED,
                 day_override=self.day_override,
                 configured_zone_ids={s.subentry_id for s in self._subentries(SUBENTRY_ZONE)},
@@ -679,6 +705,11 @@ class RemoteComfortCoordinator(DataUpdateCoordinator[Decision]):
                     add(warn, f"{entity_id} is {'missing' if state is None else state.state}")
                 else:
                     add(ok, f"{entity_id}: {state.state}")
+            if opts.get("presence_sets_away"):
+                add(ok, f"Switches to away after nobody is home for {opts.get('away_delay', 30)} min")
+                if any(e.startswith("binary_sensor.") for e in presence):
+                    add(warn, "Motion sensors turn off while people sit still. As presence they can make the "
+                              "house look empty; prefer phones or people, or raise the away delay.")
 
         zones = self._subentries(SUBENTRY_ZONE)
         rooms = self._subentries(SUBENTRY_ROOM)

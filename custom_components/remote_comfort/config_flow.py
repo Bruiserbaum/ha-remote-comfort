@@ -81,6 +81,7 @@ def _general_schema(unit: str) -> vol.Schema:
                 )
             ),
             vol.Required("presence_sets_away"): _BOOL,
+            vol.Optional("away_delay"): _minutes(),
             vol.Required(CONF_RESPECT_MANUAL): _BOOL,
             vol.Required("wake_lead"): _minutes(),
             vol.Required("sleep_lead"): _minutes(),

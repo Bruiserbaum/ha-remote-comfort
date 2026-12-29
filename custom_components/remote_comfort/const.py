@@ -64,6 +64,7 @@ SCHEDULE_DEFAULTS: dict[str, object] = {
 _COMMON_DEFAULTS: dict[str, object] = {
     CONF_RESPECT_MANUAL: True,
     "presence_sets_away": False,
+    "away_delay": 30,
     "wake_lead": 30,
     "sleep_lead": 30,
     "return_lead": 45,

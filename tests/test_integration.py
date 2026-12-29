@@ -42,7 +42,7 @@ def _temp_sensor(hass: HomeAssistant, entity_id: str, value: float):
     hass.states.async_set(entity_id, str(value), {"device_class": "temperature", "unit_of_measurement": "°F"})
 
 
-async def _setup(hass: HomeAssistant, weather: bool = False):
+async def _setup(hass: HomeAssistant, weather: bool = False, **general):
     hass.config.units = US_CUSTOMARY_SYSTEM
     user = {"name": "Home", "presence_sets_away": False, "respect_manual_changes": True,
             "wake_lead": 30, "sleep_lead": 30, "return_lead": 45,
@@ -50,6 +50,7 @@ async def _setup(hass: HomeAssistant, weather: bool = False):
             "sensor_max_age": 240}
     if weather:
         user["weather_entity"] = "weather.home"
+    user.update(general)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.flow.async_configure(result["flow_id"], user)
@@ -239,3 +240,53 @@ async def test_options_flow_and_unload(hass: HomeAssistant, freezer) -> None:
     assert entry.options["suppress_method"] == "off"
     assert entry.options["comfort_cool"] == 74
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_brief_not_home_does_not_flip_to_away(hass: HomeAssistant, freezer) -> None:
+    """A phone dropping off Wi-Fi for a few minutes must not flip a remote day to away."""
+    freezer.move_to("2026-11-23 10:00:00-08:00")  # Monday, remote day, working hours
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    _climate(hass, "climate.main", 69, 69, "heat")
+    hass.states.async_set("device_tracker.phone", "home")
+    entry = await _setup(hass, presence_entities=["device_tracker.phone"], presence_sets_away=True)
+    await _add(hass, entry, "zone", {"name": "Main", "climate_entity": "climate.main",
+                                     "unit": "Main unit", "compensate": True})
+    coordinator = entry.runtime_data
+    status = "sensor.remote_comfort_home_status"
+    assert hass.states.get(status).state == "working"
+
+    # Someone turns the heat up by hand: held
+    _climate(hass, "climate.main", 69, 72, "heat")
+    await coordinator.async_refresh()
+    assert hass.states.get("sensor.main_zone_comfort_temperature").attributes["manual_hold"]
+
+    # The phone flaps for a while: stays working, and the hold survives
+    for _ in range(5):
+        hass.states.async_set("device_tracker.phone", "not_home")
+        freezer.tick(120)
+        await coordinator.async_refresh()
+        assert hass.states.get(status).state == "working"
+        assert hass.states.get(status).attributes["away_pending"] is True
+        hass.states.async_set("device_tracker.phone", "home")
+        freezer.tick(120)
+        await coordinator.async_refresh()
+        assert hass.states.get(status).state == "working"
+    assert hass.states.get("sensor.main_zone_comfort_temperature").attributes["manual_hold"]
+    assert hass.states.get(status).attributes["presence"] == {"device_tracker.phone": "home"}
+
+    # Really gone for longer than the away delay (30 min default): away
+    hass.states.async_set("device_tracker.phone", "not_home")
+    await coordinator.async_refresh()
+    freezer.tick(29 * 60)
+    await coordinator.async_refresh()
+    assert hass.states.get(status).state == "working"
+    freezer.tick(2 * 60)
+    await coordinator.async_refresh()
+    assert hass.states.get(status).state == "away"
+    assert any("Nobody is home" in r for r in hass.states.get(status).attributes["reasons"])
+
+    # Coming home switches back straight away
+    hass.states.async_set("device_tracker.phone", "home")
+    await coordinator.async_refresh()
+    assert hass.states.get(status).state == "working"

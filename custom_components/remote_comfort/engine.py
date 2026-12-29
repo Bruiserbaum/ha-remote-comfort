@@ -150,6 +150,9 @@ class Prefs:
 
     # Presence
     presence_sets_away: bool = False
+    # Nobody must be home this long before presence switches to away targets
+    # (phones drop off Wi-Fi and motion sensors go quiet while people sit still).
+    away_delay: int = 30
 
     # Absolute limits for anything sent to a thermostat (freeze/overheat guard).
     safety_min: float = 50
